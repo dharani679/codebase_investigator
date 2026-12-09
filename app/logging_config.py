@@ -17,38 +17,39 @@ class RequestIdFilter(logging.Filter):
 def configure_logging() -> None:
     level_name = os.getenv("LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
-    handler = logging.StreamHandler()
-    handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s %(levelname)s %(name)s "
-            "request_id=%(request_id)s %(message)s"
-        )
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s "
+        "request_id=%(request_id)s %(message)s"
     )
-    handler.addFilter(RequestIdFilter())
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    console_handler.addFilter(RequestIdFilter())
 
     log_directory = Path(__file__).resolve().parents[1] / "logs"
     log_directory.mkdir(parents=True, exist_ok=True)
+    log_path = (log_directory / "app.log").resolve()
     file_handler = RotatingFileHandler(
-        log_directory / "app.log",
+        log_path,
         maxBytes=5 * 1024 * 1024,
         backupCount=3,
         encoding="utf-8",
     )
-    file_handler.setFormatter(handler.formatter)
+    file_handler.setFormatter(formatter)
     file_handler.addFilter(RequestIdFilter())
 
     root_logger = logging.getLogger()
     if not root_logger.handlers:
-        root_logger.addHandler(handler)
+        root_logger.addHandler(console_handler)
     else:
-        for existing_handler in root_logger.handlers:
-            existing_handler.addFilter(RequestIdFilter())
-            existing_handler.setFormatter(handler.formatter)
-    log_path = str((log_directory / "app.log").resolve()).lower()
+        for handler in root_logger.handlers:
+            handler.addFilter(RequestIdFilter())
+            handler.setFormatter(formatter)
+
     if not any(
-        isinstance(existing, RotatingFileHandler)
-        and str(Path(existing.baseFilename).resolve()).lower() == log_path
-        for existing in root_logger.handlers
+        isinstance(handler, RotatingFileHandler)
+        and Path(handler.baseFilename).resolve() == log_path
+        for handler in root_logger.handlers
     ):
         root_logger.addHandler(file_handler)
     root_logger.setLevel(level)

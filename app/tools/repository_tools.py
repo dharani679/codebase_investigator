@@ -32,7 +32,7 @@ def clone_repository(github_url: str) -> str:
     repo_path = REPOSITORY_DIR / owner / repo_name
     repo_path.parent.mkdir(parents=True, exist_ok=True)
     if repo_path.exists():
-        logger.info("repository_reused repository=%s/%s path=%s", owner, repo_name, repo_path)
+        logger.info("repository_reused repository=%s/%s", owner, repo_name)
         return str(repo_path)
     started_at = time.perf_counter()
     logger.info("repository_clone_started repository=%s/%s", owner, repo_name)

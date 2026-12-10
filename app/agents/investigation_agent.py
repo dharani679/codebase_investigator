@@ -1,15 +1,13 @@
 from pathlib import Path
 import logging
 import time
-
 from google import genai
 from google.genai import types
 from pydantic import ValidationError
-
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
+from app.agents.execution_memory import ExecutionMemory
 from app.tools.code_tools import read_file, search_code
 from app.tools.repository_tools import get_file_structure
-
 from app.schemas.tool_arguments import (
     GetFileStructureArgs,
     SearchCodeArgs,
@@ -17,12 +15,23 @@ from app.schemas.tool_arguments import (
 )
 
 logger = logging.getLogger(__name__)
-client = genai.Client(api_key=GEMINI_API_KEY)
+# client = genai.Client(api_key=GEMINI_API_KEY)
+GEMINI_TIMEOUT_MS = 60_000
+TOOL_TIMEOUT_SECONDS = 15
+
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        timeout=GEMINI_TIMEOUT_MS
+    )
+)
+
 TOOL_ARGUMENT_SCHEMAS = {
     "get_file_structure": GetFileStructureArgs,
     "search_code": SearchCodeArgs,
     "read_file": ReadFileArgs,
 }
+
 
 tools = [
     types.Tool(
@@ -84,10 +93,12 @@ SYSTEM_INSTRUCTION = (
 def investigate_repository(
     repo_path: str,
     question: str,
+    deadline: float,
 ) -> str:
     """
     Ask Gemini to investigate a repository using local read-only tools.
     """
+    execution_memory = ExecutionMemory()
     contents = [
         types.Content(
             role="user",
@@ -107,12 +118,16 @@ def investigate_repository(
         temperature=0.2,
     )
     for round_number in range(1, 9):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Overall investigation timed out.")
         call_started = time.perf_counter()
         logger.info(
             "gemini_call_started round=%d model=%s",
             round_number,
             GEMINI_MODEL,
         )
+        # if time.monotonic() >= deadline:
+        #     raise TimeoutError("Overall investigation timed out.")
         try:
             response = client.models.generate_content(
                 model=GEMINI_MODEL,
@@ -190,6 +205,7 @@ def investigate_repository(
                         )
                         arguments = validated_arguments.model_dump()
                         arguments["repo_path"] = repo_path
+                        arguments["timeout_seconds"] = TOOL_TIMEOUT_SECONDS
 
                     except ValidationError as error:
                         result = {
@@ -203,31 +219,51 @@ def investigate_repository(
                             call.name,
                         )
                     else:
-                        tool_started = time.perf_counter()
-                        logger.info(
-                            "agent_tool_started tool=%s",
+                        cache_hit, cached_result = execution_memory.get(
                             call.name,
+                            arguments,
                         )
-                        try:
-                            result = function(**arguments)
-                        except Exception as error:
-                            result = {
-                                "error": str(error)
-                            }
-                            logger.exception(
-                                "agent_tool_failed tool=%s",
+                        if cache_hit:
+                            result = cached_result
+                            logger.info(
+                                "agent_tool_memory_hit tool=%s",
                                 call.name,
                             )
                         else:
+                            tool_started = time.perf_counter()
                             logger.info(
-                                "agent_tool_finished tool=%s duration_ms=%.1f result_type=%s",
+                                "agent_tool_started tool=%s",
                                 call.name,
-                                (
-                                    time.perf_counter()
-                                    - tool_started
-                                ) * 1000,
-                                type(result).__name__,
                             )
+                            try:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        "Overall investigation timed out."
+                                    )
+                                result = function(**arguments)
+                            except Exception as error:
+                                result = {
+                                    "error": str(error)
+                                }
+                                logger.exception(
+                                    "agent_tool_failed tool=%s",
+                                    call.name,
+                                )
+                            else:
+                                execution_memory.remember(
+                                    call.name,
+                                    arguments,
+                                    result,
+                                )
+                                logger.info(
+                                    "agent_tool_finished tool=%s duration_ms=%.1f result_type=%s",
+                                    call.name,
+                                    (
+                                        time.perf_counter()
+                                        - tool_started
+                                    ) * 1000,
+                                    type(result).__name__,
+                                )
             function_responses.append(
                 types.Part(
                     function_response=types.FunctionResponse(

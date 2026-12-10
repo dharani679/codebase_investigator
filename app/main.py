@@ -20,6 +20,8 @@ app = FastAPI(
     version="1.0.0"
 )
 
+INVESTIGATION_TIMEOUT_SECONDS = 120
+
 
 @app.middleware("http")
 async def log_http_requests(request: Request, call_next):
@@ -82,7 +84,20 @@ def investigate(request: InvestigationRequest, http_request: Request):
         raise HTTPException(status_code=502, detail=str(error)) from error
 
     try:
-        answer = investigate_repository(repo_path, request.question)
+        # answer = investigate_repository(repo_path, request.question)
+        deadline = time.monotonic() + INVESTIGATION_TIMEOUT_SECONDS
+
+        answer = investigate_repository(
+            repo_path,
+            request.question,
+            deadline=deadline,
+        )
+    except TimeoutError as error:
+        raise HTTPException(
+            status_code=504,
+            detail=str(error),
+        ) from error
+
     except Exception as error:
         raise HTTPException(
             status_code=502,

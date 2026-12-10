@@ -60,7 +60,46 @@ def clone_repository(github_url: str) -> str:
         logger.exception("repository_clone_timed_out repository=%s/%s", owner, repo_name)
         raise RuntimeError("Repository cloning timed out.")
  
-def get_file_structure(repo_path: str) -> list:
+
+def get_file_structure(
+    repo_path: str,
+    timeout_seconds: int = 15
+) -> list:
+    repository = Path(repo_path)
+
+    if not repository.exists():
+        raise FileNotFoundError("Repository not found")
+
+    started_at = time.perf_counter()
+    files = []
+
+    for item in repository.rglob("*"):
+
+        # Check whether the execution time has exceeded the limit.
+        elapsed_time = time.perf_counter() - started_at
+
+        if elapsed_time > timeout_seconds:
+            logger.warning(
+                "repository_file_structure_timeout timeout_seconds=%d",
+                timeout_seconds,
+            )
+            raise TimeoutError(
+                "File structure extraction timed out."
+            )
+
+        if ".git" in item.parts:
+            continue
+
+        if item.is_file():
+            files.append(str(item.relative_to(repository)))
+
+    logger.info(
+        "repository_file_structure_read file_count=%d duration_ms=%.1f",
+        len(files),
+        (time.perf_counter() - started_at) * 1000,
+    )
+
+    return files
     repository = Path(repo_path)
     if not repository.exists():
         raise FileNotFoundError("Repository not found")

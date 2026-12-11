@@ -1,9 +1,16 @@
 import logging
 import time
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from app.logging_config import configure_logging, request_id_context
 
 
@@ -11,8 +18,10 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 from app.schemas.request import InvestigationRequest
+from app.schemas.session import RepositoryStatus, SessionCreateRequest, SessionResponse
 from app.agents.investigation_agent import investigate_repository
 from app.tools.repository_tools import clone_repository
+from app.storage.session_store import create_session, get_session, update_repository_status
 
 app = FastAPI(
     title="Codebase Investigation Agent",
@@ -60,6 +69,76 @@ def health_check():
     return {
         "status": "healthy"
     }
+
+
+def clone_repository_for_session(session_id: UUID, github_url: str) -> None:
+    update_repository_status(session_id, RepositoryStatus.CLONING)
+    try:
+        repository_path = clone_repository(github_url)
+    except Exception:
+        update_repository_status(session_id, RepositoryStatus.FAILED)
+        logger.exception(
+            "session_repository_clone_failed session_id=%s",
+            session_id,
+        )
+    else:
+        update_repository_status(
+            session_id,
+            RepositoryStatus.READY,
+            repository_path,
+        )
+
+
+@app.post("/api/v1/sessions", response_model=SessionResponse, status_code=201)
+def create_session_endpoint(
+    request: SessionCreateRequest,
+    background_tasks: BackgroundTasks,
+):
+    session = create_session(str(request.github_url))
+    background_tasks.add_task(
+        clone_repository_for_session,
+        session.session_id,
+        str(request.github_url),
+    )
+    return session
+
+
+@app.get("/api/v1/sessions/{session_id}", response_model=SessionResponse)
+def get_session_endpoint(session_id: UUID):
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return session
+
+
+@app.websocket("/api/v1/sessions/{session_id}/ws")
+async def session_websocket(websocket: WebSocket, session_id: str):
+    try:
+        parsed_session_id = UUID(session_id)
+    except ValueError:
+        await websocket.close(code=1008, reason="Invalid session ID.")
+        return
+
+    session = get_session(parsed_session_id)
+    if session is None:
+        await websocket.close(code=1008, reason="Session not found.")
+        return
+    if session.status.value != "ACTIVE":
+        await websocket.close(code=1008, reason="Session is not active.")
+        return
+
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "session_id": str(session.session_id),
+            "repository_status": session.repository_status.value,
+        }
+    )
+    try:
+        while True:
+            await websocket.receive()
+    except WebSocketDisconnect:
+        logger.info("session_websocket_disconnected session_id=%s", session.session_id)
 
 
 @app.post("/api/v1/investigate")

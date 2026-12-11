@@ -64,7 +64,7 @@ def clone_repository(github_url: str) -> str:
 def get_file_structure(
     repo_path: str,
     timeout_seconds: int = 15
-) -> list:
+) -> list[str]:
     repository = Path(repo_path)
 
     if not repository.exists():

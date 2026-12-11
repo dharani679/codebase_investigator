@@ -1,17 +1,20 @@
 from pathlib import Path
 import logging
 import time
+from collections.abc import Callable
 from google import genai
 from google.genai import types
 from pydantic import ValidationError
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
-from app.agents.execution_memory import ExecutionMemory
+from app.agents.execution_state import AgentExecutionState
+from app.agents.execution_types import ToolResult
 from app.tools.code_tools import read_file, search_code
 from app.tools.repository_tools import get_file_structure
 from app.schemas.tool_arguments import (
     GetFileStructureArgs,
     SearchCodeArgs,
     ReadFileArgs,
+    ToolArguments,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,7 +29,7 @@ client = genai.Client(
     )
 )
 
-TOOL_ARGUMENT_SCHEMAS = {
+TOOL_ARGUMENT_SCHEMAS: dict[str, type[ToolArguments]] = {
     "get_file_structure": GetFileStructureArgs,
     "search_code": SearchCodeArgs,
     "read_file": ReadFileArgs,
@@ -76,7 +79,7 @@ tools = [
     )
 ]
 
-TOOL_FUNCTIONS = {
+TOOL_FUNCTIONS: dict[str, Callable[..., ToolResult]] = {
     "get_file_structure": get_file_structure,
     "search_code": search_code,
     "read_file": read_file,
@@ -98,51 +101,56 @@ def investigate_repository(
     """
     Ask Gemini to investigate a repository using local read-only tools.
     """
-    execution_memory = ExecutionMemory()
-    contents = [
+    state = AgentExecutionState(
+        repo_path=repo_path,
+        question=question,
+        deadline=deadline,
+    )
+    state.contents.append(
         types.Content(
             role="user",
             parts=[
                 types.Part(
                     text=(
-                        f"Repository path: {repo_path}\n"
-                        f"Question: {question}"
+                        f"Repository path: {state.repo_path}\n"
+                        f"Question: {state.question}"
                     )
                 )
             ],
         )
-    ]
+    )
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
         tools=tools,
         temperature=0.2,
     )
     for round_number in range(1, 9):
-        if time.monotonic() >= deadline:
+        state.round_number = round_number
+        if time.monotonic() >= state.deadline:
             raise TimeoutError("Overall investigation timed out.")
         call_started = time.perf_counter()
         logger.info(
             "gemini_call_started round=%d model=%s",
-            round_number,
+            state.round_number,
             GEMINI_MODEL,
         )
-        # if time.monotonic() >= deadline:
+        # if time.monotonic() >= state.deadline:
         #     raise TimeoutError("Overall investigation timed out.")
         try:
             response = client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=contents,
+                contents=state.contents,
                 config=config,
             )
         except Exception:
             logger.exception(
                 "gemini_call_failed round=%d",
-                round_number,
+                state.round_number,
             )
             raise
         logger.info(
             "gemini_call_finished round=%d duration_ms=%.1f",
-            round_number,
+            state.round_number,
             (time.perf_counter() - call_started) * 1000,
         )
         candidate = (
@@ -153,11 +161,11 @@ def investigate_repository(
         if candidate is None or candidate.content is None:
             logger.warning(
                 "gemini_empty_response round=%d",
-                round_number,
+                state.round_number,
             )
             raise RuntimeError("Gemini returned an empty response.")
         model_content = candidate.content
-        contents.append(model_content)
+        state.contents.append(model_content)
         calls = [
             part.function_call
             for part in (model_content.parts or [])
@@ -168,24 +176,24 @@ def investigate_repository(
             if not answer:
                 logger.warning(
                     "gemini_empty_text round=%d",
-                    round_number,
+                    state.round_number,
                 )
                 raise RuntimeError("Gemini returned no text answer.")
             logger.info(
                 "agent_answer_ready rounds=%d",
-                round_number,
+                state.round_number,
             )
             return answer
         logger.info(
             "agent_tool_calls_received round=%d count=%d",
-            round_number,
+            state.round_number,
             len(calls),
         )
-        function_responses = []
+        function_responses: list[types.Part] = []
         for call in calls:
             function = TOOL_FUNCTIONS.get(call.name)
             if function is None:
-                result = {
+                result: ToolResult = {
                     "error": f"Unknown tool: {call.name}"
                 }
                 logger.warning(
@@ -204,7 +212,7 @@ def investigate_repository(
                             dict(call.args or {})
                         )
                         arguments = validated_arguments.model_dump()
-                        arguments["repo_path"] = repo_path
+                        arguments["repo_path"] = state.repo_path
                         arguments["timeout_seconds"] = TOOL_TIMEOUT_SECONDS
 
                     except ValidationError as error:
@@ -219,11 +227,11 @@ def investigate_repository(
                             call.name,
                         )
                     else:
-                        cache_hit, cached_result = execution_memory.get(
+                        cached_result = state.execution_memory.get(
                             call.name,
                             arguments,
                         )
-                        if cache_hit:
+                        if cached_result is not None:
                             result = cached_result
                             logger.info(
                                 "agent_tool_memory_hit tool=%s",
@@ -236,7 +244,7 @@ def investigate_repository(
                                 call.name,
                             )
                             try:
-                                if time.monotonic() >= deadline:
+                                if time.monotonic() >= state.deadline:
                                     raise TimeoutError(
                                         "Overall investigation timed out."
                                     )
@@ -250,7 +258,7 @@ def investigate_repository(
                                     call.name,
                                 )
                             else:
-                                execution_memory.remember(
+                                state.execution_memory.remember(
                                     call.name,
                                     arguments,
                                     result,
@@ -274,7 +282,7 @@ def investigate_repository(
                     )
                 )
             )
-        contents.append(
+        state.contents.append(
             types.Content(
                 role="user",
                 parts=function_responses,

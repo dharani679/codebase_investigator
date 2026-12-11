@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from collections.abc import Mapping
+
+from app.agents.execution_types import ToolResult
 
 
 @dataclass
@@ -16,10 +18,10 @@ class ExecutionMemory:
     its per-investigation lifetime avoids leaking data between requests.
     """
 
-    _results: dict[str, Any] = field(default_factory=dict)
+    _results: dict[str, ToolResult] = field(default_factory=dict)
 
     @staticmethod
-    def _key(tool_name: str, arguments: dict[str, Any]) -> str:
+    def _key(tool_name: str, arguments: Mapping[str, object]) -> str:
         return json.dumps(
             [tool_name, arguments],
             sort_keys=True,
@@ -27,16 +29,18 @@ class ExecutionMemory:
             default=str,
         )
 
-    def get(self, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
+    def get(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+    ) -> ToolResult | None:
         key = self._key(tool_name, arguments)
-        if key not in self._results:
-            return False, None
-        return True, self._results[key]
+        return self._results.get(key)
 
     def remember(
         self,
         tool_name: str,
-        arguments: dict[str, Any],
-        result: Any,
+        arguments: Mapping[str, object],
+        result: ToolResult,
     ) -> None:
         self._results[self._key(tool_name, arguments)] = result

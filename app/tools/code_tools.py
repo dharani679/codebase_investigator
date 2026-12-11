@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import logging
 import time
+from app.agents.execution_types import SearchCodeMatch
 
 
 logger = logging.getLogger(__name__)
@@ -12,9 +13,9 @@ def search_code(
     repo_path: str,
     keyword: str,
     timeout_seconds: int = 15
-) -> list:
+) -> list[SearchCodeMatch]:
     repository = Path(repo_path)
-    results = []
+    results: list[SearchCodeMatch] = []
     started_at = time.perf_counter()
 
     for file_path in repository.rglob("*.py"):

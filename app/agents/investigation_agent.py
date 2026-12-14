@@ -6,7 +6,7 @@ from google import genai
 from google.genai import types
 from pydantic import ValidationError
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
-from app.agents.execution_state import AgentExecutionState
+from app.agents.execution_state import AgentExecutionState, ExecutionStatus
 from app.agents.execution_types import ToolResult
 from app.tools.code_tools import read_file, search_code
 from app.tools.repository_tools import get_file_structure
@@ -106,6 +106,22 @@ def investigate_repository(
         question=question,
         deadline=deadline,
     )
+    state.status = ExecutionStatus.RUNNING
+    try:
+        answer = _run_investigation(state)
+    except TimeoutError as error:
+        state.status = ExecutionStatus.TIMED_OUT
+        state.error = str(error)
+        raise
+    except Exception as error:
+        state.status = ExecutionStatus.FAILED
+        state.error = str(error)
+        raise
+    state.status = ExecutionStatus.COMPLETED
+    return answer
+
+
+def _run_investigation(state: AgentExecutionState) -> str:
     state.contents.append(
         types.Content(
             role="user",
@@ -153,6 +169,8 @@ def investigate_repository(
             state.round_number,
             (time.perf_counter() - call_started) * 1000,
         )
+        if time.monotonic() >= state.deadline:
+            raise TimeoutError("Overall investigation timed out.")
         candidate = (
             response.candidates[0]
             if response.candidates
@@ -179,6 +197,8 @@ def investigate_repository(
                     state.round_number,
                 )
                 raise RuntimeError("Gemini returned no text answer.")
+            if time.monotonic() >= state.deadline:
+                raise TimeoutError("Overall investigation timed out.")
             logger.info(
                 "agent_answer_ready rounds=%d",
                 state.round_number,
@@ -243,11 +263,11 @@ def investigate_repository(
                                 "agent_tool_started tool=%s",
                                 call.name,
                             )
+                            if time.monotonic() >= state.deadline:
+                                raise TimeoutError(
+                                    "Overall investigation timed out."
+                                )
                             try:
-                                if time.monotonic() >= state.deadline:
-                                    raise TimeoutError(
-                                        "Overall investigation timed out."
-                                    )
                                 result = function(**arguments)
                             except Exception as error:
                                 result = {
@@ -288,6 +308,8 @@ def investigate_repository(
                 parts=function_responses,
             )
         )
+    if time.monotonic() >= state.deadline:
+        raise TimeoutError("Overall investigation timed out.")
     raise RuntimeError(
         "Gemini exceeded the maximum number of tool-call rounds."
     )

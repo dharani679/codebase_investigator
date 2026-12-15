@@ -97,6 +97,7 @@ def investigate_repository(
     repo_path: str,
     question: str,
     deadline: float,
+    conversation_history: list[dict[str, str]] | None = None,
 ) -> str:
     """
     Ask Gemini to investigate a repository using local read-only tools.
@@ -108,7 +109,7 @@ def investigate_repository(
     )
     state.status = ExecutionStatus.RUNNING
     try:
-        answer = _run_investigation(state)
+        answer = _run_investigation(state, conversation_history)
     except TimeoutError as error:
         state.status = ExecutionStatus.TIMED_OUT
         state.error = str(error)
@@ -121,7 +122,25 @@ def investigate_repository(
     return answer
 
 
-def _run_investigation(state: AgentExecutionState) -> str:
+def _run_investigation(
+    state: AgentExecutionState,
+    conversation_history: list[dict[str, str]] | None = None,
+) -> str:
+    for message in conversation_history or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role not in {"user", "assistant"} or not isinstance(content, str):
+            raise ValueError(
+                "Conversation messages must have a user or assistant role "
+                "and string content."
+            )
+        state.contents.append(
+            types.Content(
+                role="model" if role == "assistant" else "user",
+                parts=[types.Part(text=content)],
+            )
+        )
+
     state.contents.append(
         types.Content(
             role="user",

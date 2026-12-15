@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,7 @@ def _connect() -> sqlite3.Connection:
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
@@ -29,6 +31,18 @@ def _initialize_database(connection: sqlite3.Connection) -> None:
             repository_status TEXT NOT NULL DEFAULT 'PENDING'
                 CHECK (repository_status IN ('PENDING', 'CLONING', 'READY', 'FAILED')),
             local_repository_path TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversation_messages (
+            message_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL
+                REFERENCES sessions(session_id),
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
         )
         """
     )
@@ -51,10 +65,65 @@ def _initialize_database(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
+def save_conversation_message(
+    session_id: UUID,
+    role: str,
+    content: str,
+) -> UUID:
+    if role not in {"user", "assistant"}:
+        raise ValueError("role must be 'user' or 'assistant'.")
+
+    message_id = uuid4()
+    created_at = datetime.now(timezone.utc)
+    with closing(_connect()) as connection, connection:
+        _initialize_database(connection)
+        connection.execute(
+            """
+            INSERT INTO conversation_messages
+                (message_id, session_id, role, content, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                str(message_id),
+                str(session_id),
+                role,
+                content,
+                created_at.isoformat(),
+            ),
+        )
+
+    return message_id
+
+
+def get_conversation_messages(session_id: UUID) -> list[dict[str, str]]:
+    with closing(_connect()) as connection, connection:
+        _initialize_database(connection)
+        rows = connection.execute(
+            """
+            SELECT message_id, session_id, role, content, created_at
+            FROM conversation_messages
+            WHERE session_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (str(session_id),),
+        ).fetchall()
+
+    return [
+        {
+            "message_id": row["message_id"],
+            "session_id": row["session_id"],
+            "role": row["role"],
+            "content": row["content"],
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
 def create_session(github_url: str) -> SessionResponse:
     session_id = uuid4()
     created_at = datetime.now(timezone.utc)
-    with _connect() as connection:
+    with closing(_connect()) as connection, connection:
         _initialize_database(connection)
         connection.execute(
             """
@@ -79,7 +148,7 @@ def update_repository_status(
     repository_status: RepositoryStatus,
     local_repository_path: str = "",
 ) -> None:
-    with _connect() as connection:
+    with closing(_connect()) as connection, connection:
         _initialize_database(connection)
         connection.execute(
             """
@@ -92,7 +161,7 @@ def update_repository_status(
 
 
 def get_session(session_id: UUID) -> Optional[SessionResponse]:
-    with _connect() as connection:
+    with closing(_connect()) as connection, connection:
         _initialize_database(connection)
         row = connection.execute(
             """

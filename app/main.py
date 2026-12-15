@@ -21,7 +21,13 @@ from app.schemas.request import InvestigationRequest
 from app.schemas.session import RepositoryStatus, SessionCreateRequest, SessionResponse
 from app.agents.investigation_agent import investigate_repository
 from app.tools.repository_tools import clone_repository
-from app.storage.session_store import create_session, get_session, update_repository_status
+from app.storage.session_store import (
+    create_session,
+    get_conversation_messages,
+    get_session,
+    save_conversation_message,
+    update_repository_status,
+)
 
 app = FastAPI(
     title="Codebase Investigation Agent",
@@ -136,7 +142,166 @@ async def session_websocket(websocket: WebSocket, session_id: str):
     )
     try:
         while True:
-            await websocket.receive()
+            try:
+                message = await websocket.receive_json()
+            except ValueError:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": "Message must be valid JSON.",
+                    }
+                )
+                continue
+
+            if not isinstance(message, dict) or message.get("type") != "question":
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": 'Expected a message with type "question".',
+                    }
+                )
+                continue
+
+            question = message.get("question")
+            if not isinstance(question, str) or not question.strip():
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": "Question must be a non-empty string.",
+                    }
+                )
+                continue
+            question = question.strip()
+            logger.info(
+                "websocket_question_received session_id=%s question=%r",
+                parsed_session_id,
+                question,
+            )
+
+            current_session = get_session(parsed_session_id)
+            if current_session is None:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": "Session not found.",
+                    }
+                )
+                continue
+            if current_session.repository_status != RepositoryStatus.READY:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": (
+                            "Repository is not ready. "
+                            f"Current status: {current_session.repository_status.value}."
+                        ),
+                    }
+                )
+                continue
+
+            try:
+                conversation_history = get_conversation_messages(
+                    parsed_session_id
+                )
+            except Exception:
+                logger.exception(
+                    "websocket_conversation_history_load_failed session_id=%s",
+                    parsed_session_id,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": "Conversation history could not be loaded.",
+                    }
+                )
+                continue
+
+            try:
+                investigation_started_at = time.perf_counter()
+                logger.info(
+                    "websocket_investigation_started session_id=%s history_message_count=%d",
+                    parsed_session_id,
+                    len(conversation_history),
+                )
+                answer = investigate_repository(
+                    current_session.local_repository_path,
+                    question,
+                    deadline=time.monotonic() + INVESTIGATION_TIMEOUT_SECONDS,
+                    conversation_history=conversation_history,
+                )
+            except TimeoutError as error:
+                logger.warning(
+                    "websocket_investigation_timed_out session_id=%s duration_ms=%.1f error=%s",
+                    parsed_session_id,
+                    (time.perf_counter() - investigation_started_at) * 1000,
+                    error,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": str(error),
+                    }
+                )
+            except Exception as error:
+                logger.exception(
+                    "websocket_investigation_failed session_id=%s duration_ms=%.1f",
+                    current_session.session_id,
+                    (time.perf_counter() - investigation_started_at) * 1000,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": f"Repository investigation failed: {error}",
+                    }
+                )
+            else:
+                logger.info(
+                    "websocket_investigation_completed session_id=%s duration_ms=%.1f",
+                    parsed_session_id,
+                    (time.perf_counter() - investigation_started_at) * 1000,
+                )
+                try:
+                    save_conversation_message(
+                        parsed_session_id,
+                        "user",
+                        question,
+                    )
+                    save_conversation_message(
+                        parsed_session_id,
+                        "assistant",
+                        answer,
+                    )
+                except Exception:
+                    logger.exception(
+                        "websocket_conversation_history_save_failed session_id=%s",
+                        parsed_session_id,
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Investigation completed, but conversation "
+                                "history could not be saved."
+                            ),
+                        }
+                    )
+                    continue
+
+                logger.info(
+                    "websocket_conversation_messages_saved session_id=%s",
+                    parsed_session_id,
+                )
+                logger.info(
+                    "websocket_answer_ready session_id=%s answer=%r",
+                    parsed_session_id,
+                    answer,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "response",
+                        "answer": answer,
+                    }
+                )
     except WebSocketDisconnect:
         logger.info("session_websocket_disconnected session_id=%s", session.session_id)
 

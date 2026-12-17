@@ -23,7 +23,7 @@ from app.agents.investigation_agent import investigate_repository
 from app.tools.repository_tools import clone_repository
 from app.storage.session_store import (
     create_session,
-    get_conversation_messages,
+    get_recent_conversation_messages,
     get_session,
     save_conversation_message,
     update_repository_status,
@@ -200,7 +200,7 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 continue
 
             try:
-                conversation_history = get_conversation_messages(
+                conversation_history = get_recent_conversation_messages(
                     parsed_session_id
                 )
             except Exception:

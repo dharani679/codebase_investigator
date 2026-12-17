@@ -5,7 +5,11 @@ from collections.abc import Callable
 from google import genai
 from google.genai import types
 from pydantic import ValidationError
-from app.config import GEMINI_API_KEY, GEMINI_MODEL
+from app.config import (
+    CONVERSATION_HISTORY_TOKEN_BUDGET,
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+)
 from app.agents.execution_state import AgentExecutionState, ExecutionStatus
 from app.agents.execution_types import ToolResult
 from app.tools.code_tools import read_file, search_code
@@ -126,20 +130,9 @@ def _run_investigation(
     state: AgentExecutionState,
     conversation_history: list[dict[str, str]] | None = None,
 ) -> str:
-    for message in conversation_history or []:
-        role = message.get("role")
-        content = message.get("content")
-        if role not in {"user", "assistant"} or not isinstance(content, str):
-            raise ValueError(
-                "Conversation messages must have a user or assistant role "
-                "and string content."
-            )
-        state.contents.append(
-            types.Content(
-                role="model" if role == "assistant" else "user",
-                parts=[types.Part(text=content)],
-            )
-        )
+    selected_history = _select_conversation_history(conversation_history or [])
+    for content in selected_history:
+        state.contents.append(content)
 
     state.contents.append(
         types.Content(
@@ -332,3 +325,56 @@ def _run_investigation(
     raise RuntimeError(
         "Gemini exceeded the maximum number of tool-call rounds."
     )
+
+
+def _select_conversation_history(
+    conversation_history: list[dict[str, str]],
+) -> list[types.Content]:
+    """Select a contiguous suffix of complete turns within the history budget."""
+    turns: list[list[types.Content]] = []
+    pending_user: types.Content | None = None
+    for message in conversation_history:
+        role = message.get("role")
+        content = message.get("content")
+        if role not in {"user", "assistant"} or not isinstance(content, str):
+            raise ValueError(
+                "Conversation messages must have a user or assistant role "
+                "and string content."
+            )
+        item = types.Content(
+            role="model" if role == "assistant" else "user",
+            parts=[types.Part(text=content)],
+        )
+        if role == "user":
+            pending_user = item
+        elif pending_user is not None:
+            turns.append([pending_user, item])
+            pending_user = None
+
+    selected_turns: list[list[types.Content]] = []
+    for turn in reversed(turns):
+        candidate_turns = [turn, *selected_turns]
+        candidate_contents = [
+            content for complete_turn in candidate_turns for content in complete_turn
+        ]
+        try:
+            token_count = client.models.count_tokens(
+                model=GEMINI_MODEL,
+                contents=candidate_contents,
+            ).total_tokens
+            if token_count is None:
+                raise ValueError("Gemini token count response was empty.")
+        except Exception:
+            logger.exception(
+                "conversation_history_token_count_failed selected_turn_count=%d",
+                len(selected_turns),
+            )
+            # Retain only the already-counted recent suffix; with no successful
+            # count, the conservative fallback is to send no historical turns.
+            break
+
+        if token_count > CONVERSATION_HISTORY_TOKEN_BUDGET:
+            break
+        selected_turns = candidate_turns
+
+    return [content for turn in selected_turns for content in turn]

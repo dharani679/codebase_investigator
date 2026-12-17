@@ -62,6 +62,53 @@ class ConversationStorageTests(unittest.TestCase):
         self.assertEqual(timestamps, sorted(timestamps))
         self.assertEqual([message["content"] for message in messages], ["First", "Second"])
 
+    def test_recent_history_is_empty_without_complete_turns(self) -> None:
+        self.assertEqual(
+            session_store.get_recent_conversation_messages(self.session.session_id),
+            [],
+        )
+
+    def test_recent_history_below_limit_returns_complete_turns(self) -> None:
+        session_store.save_conversation_message(self.session.session_id, "user", "Q1")
+        session_store.save_conversation_message(self.session.session_id, "assistant", "A1")
+
+        messages = session_store.get_recent_conversation_messages(
+            self.session.session_id, turn_limit=3
+        )
+
+        self.assertEqual([message["content"] for message in messages], ["Q1", "A1"])
+
+    def test_recent_history_limits_turns_and_preserves_chronological_order(self) -> None:
+        for index in range(1, 5):
+            session_store.save_conversation_message(
+                self.session.session_id, "user", f"Q{index}"
+            )
+            session_store.save_conversation_message(
+                self.session.session_id, "assistant", f"A{index}"
+            )
+
+        messages = session_store.get_recent_conversation_messages(
+            self.session.session_id, turn_limit=2
+        )
+
+        self.assertEqual(
+            [message["content"] for message in messages], ["Q3", "A3", "Q4", "A4"]
+        )
+        # Retrieval is bounded; the complete transcript remains in SQLite.
+        self.assertEqual(len(session_store.get_conversation_messages(self.session.session_id)), 8)
+
+    def test_recent_history_skips_incomplete_turns(self) -> None:
+        session_store.save_conversation_message(self.session.session_id, "user", "Unanswered")
+        session_store.save_conversation_message(self.session.session_id, "user", "Q1")
+        session_store.save_conversation_message(self.session.session_id, "assistant", "A1")
+        session_store.save_conversation_message(self.session.session_id, "user", "Still unanswered")
+
+        messages = session_store.get_recent_conversation_messages(
+            self.session.session_id, turn_limit=2
+        )
+
+        self.assertEqual([message["content"] for message in messages], ["Q1", "A1"])
+
     def test_messages_are_isolated_between_sessions(self) -> None:
         other_session = session_store.create_session(
             "https://github.com/example/another-repository"

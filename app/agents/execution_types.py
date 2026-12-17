@@ -9,6 +9,10 @@ class SearchCodeMatch(TypedDict):
     code: str
 
 
+class ToolTruncationNotice(TypedDict):
+    notice: str
+
+
 class ToolError(TypedDict):
     error: str
 
@@ -18,4 +22,10 @@ class ToolValidationError(TypedDict):
     details: list[dict[str, object]]
 
 
-ToolResult = str | list[str] | list[SearchCodeMatch] | ToolError | ToolValidationError
+ToolResult = (
+    str
+    | list[str]
+    | list[SearchCodeMatch | ToolTruncationNotice]
+    | ToolError
+    | ToolValidationError
+)

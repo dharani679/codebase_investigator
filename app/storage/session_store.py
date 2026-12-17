@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -10,6 +11,9 @@ from app.schemas.session import RepositoryStatus, SessionResponse, SessionStatus
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATABASE_PATH = BASE_DIR / "data" / "sessions.db"
+CONVERSATION_HISTORY_TURN_LIMIT = int(
+    os.getenv("CONVERSATION_HISTORY_TURN_LIMIT", "10")
+)
 
 
 def _connect() -> sqlite3.Connection:
@@ -118,6 +122,28 @@ def get_conversation_messages(session_id: UUID) -> list[dict[str, str]]:
         }
         for row in rows
     ]
+
+
+def get_recent_conversation_messages(
+    session_id: UUID,
+    turn_limit: int = CONVERSATION_HISTORY_TURN_LIMIT,
+) -> list[dict[str, str]]:
+    """Return recent complete user/assistant turns, oldest selected turn first."""
+    if turn_limit <= 0:
+        return []
+
+    messages = get_conversation_messages(session_id)
+    turns: list[list[dict[str, str]]] = []
+    pending_user: dict[str, str] | None = None
+    for message in messages:
+        if message["role"] == "user":
+            # A new user message makes any previous unanswered question incomplete.
+            pending_user = message
+        elif pending_user is not None:
+            turns.append([pending_user, message])
+            pending_user = None
+
+    return [message for turn in turns[-turn_limit:] for message in turn]
 
 
 def create_session(github_url: str) -> SessionResponse:

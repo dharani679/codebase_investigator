@@ -8,6 +8,10 @@ from urllib.parse import urlparse
 BASE_DIR = Path(__file__).resolve().parents[2]
 REPOSITORY_DIR = BASE_DIR / "repositories"
 logger = logging.getLogger(__name__)
+MAX_FILE_STRUCTURE_PATHS = 500
+FILE_STRUCTURE_TRUNCATION_NOTICE = (
+    f"[TRUNCATED: file structure limited to {MAX_FILE_STRUCTURE_PATHS} paths.]"
+)
 
 
 def clone_repository(github_url: str) -> str:
@@ -91,6 +95,9 @@ def get_file_structure(
             continue
 
         if item.is_file():
+            if len(files) == MAX_FILE_STRUCTURE_PATHS:
+                files.append(FILE_STRUCTURE_TRUNCATION_NOTICE)
+                break
             files.append(str(item.relative_to(repository)))
 
     logger.info(
@@ -99,15 +106,4 @@ def get_file_structure(
         (time.perf_counter() - started_at) * 1000,
     )
 
-    return files
-    repository = Path(repo_path)
-    if not repository.exists():
-        raise FileNotFoundError("Repository not found")
-    files = []
-    for item in repository.rglob("*"):
-        if ".git" in item.parts:
-            continue
-        if item.is_file():
-            files.append(str(item.relative_to(repository)))
-    logger.info("repository_file_structure_read file_count=%d", len(files))
     return files

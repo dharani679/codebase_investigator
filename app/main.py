@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from urllib.parse import urlparse
@@ -19,13 +20,19 @@ logger = logging.getLogger(__name__)
 
 from app.schemas.request import InvestigationRequest
 from app.schemas.session import RepositoryStatus, SessionCreateRequest, SessionResponse
-from app.agents.investigation_agent import investigate_repository
+from app.agents.investigation_agent import (
+    investigate_repository,
+    update_conversation_summary,
+)
 from app.tools.repository_tools import clone_repository
 from app.storage.session_store import (
+    begin_conversation_turn,
+    complete_conversation_turn,
     create_session,
+    fail_conversation_turn,
     get_recent_conversation_messages,
+    get_conversation_summary,
     get_session,
-    save_conversation_message,
     update_repository_status,
 )
 
@@ -173,9 +180,9 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 continue
             question = question.strip()
             logger.info(
-                "websocket_question_received session_id=%s question=%r",
+                "websocket_question_received session_id=%s question_length=%d",
                 parsed_session_id,
-                question,
+                len(question),
             )
 
             current_session = get_session(parsed_session_id)
@@ -200,13 +207,49 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 continue
 
             try:
+                turn_id, lease_owner_token = begin_conversation_turn(
+                    parsed_session_id, question
+                )
+            except Exception as error:
+                logger.warning(
+                    "websocket_conversation_turn_begin_failed session_id=%s error_type=%s",
+                    parsed_session_id,
+                    type(error).__name__,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": str(error),
+                    }
+                )
+                continue
+
+            def persist_turn_failure(status: str, operation: str) -> None:
+                try:
+                    fail_conversation_turn(
+                        parsed_session_id, turn_id, lease_owner_token, status
+                    )
+                except Exception as persistence_error:
+                    logger.error(
+                        "websocket_turn_failure_persistence_failed "
+                        "session_id=%s turn_id=%s status=%s operation=%s error_type=%s",
+                        parsed_session_id,
+                        turn_id,
+                        status,
+                        operation,
+                        type(persistence_error).__name__,
+                    )
+
+            try:
                 conversation_history = get_recent_conversation_messages(
                     parsed_session_id
                 )
             except Exception:
+                persist_turn_failure("FAILED", "history_load")
                 logger.exception(
-                    "websocket_conversation_history_load_failed session_id=%s",
+                    "websocket_conversation_history_load_failed session_id=%s turn_id=%s",
                     parsed_session_id,
+                    turn_id,
                 )
                 await websocket.send_json(
                     {
@@ -217,24 +260,44 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 continue
 
             try:
+                conversation_summary = get_conversation_summary(parsed_session_id)
+            except Exception as error:
+                conversation_summary = None
+                logger.warning(
+                    "websocket_conversation_summary_load_failed "
+                    "session_id=%s turn_id=%s error_type=%s",
+                    parsed_session_id,
+                    turn_id,
+                    type(error).__name__,
+                )
+
+            try:
                 investigation_started_at = time.perf_counter()
                 logger.info(
                     "websocket_investigation_started session_id=%s history_message_count=%d",
                     parsed_session_id,
                     len(conversation_history),
                 )
-                answer = investigate_repository(
+                answer = await asyncio.to_thread(
+                    investigate_repository,
                     current_session.local_repository_path,
                     question,
                     deadline=time.monotonic() + INVESTIGATION_TIMEOUT_SECONDS,
                     conversation_history=conversation_history,
+                    conversation_summary=conversation_summary,
                 )
+            except asyncio.CancelledError:
+                persist_turn_failure("FAILED", "investigation_cancelled")
+                raise
             except TimeoutError as error:
+                persist_turn_failure("TIMED_OUT", "investigation_timeout")
                 logger.warning(
-                    "websocket_investigation_timed_out session_id=%s duration_ms=%.1f error=%s",
+                    "websocket_investigation_timed_out session_id=%s turn_id=%s "
+                    "duration_ms=%.1f error_type=%s",
                     parsed_session_id,
+                    turn_id,
                     (time.perf_counter() - investigation_started_at) * 1000,
-                    error,
+                    type(error).__name__,
                 )
                 await websocket.send_json(
                     {
@@ -243,10 +306,14 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     }
                 )
             except Exception as error:
-                logger.exception(
-                    "websocket_investigation_failed session_id=%s duration_ms=%.1f",
+                persist_turn_failure("FAILED", "investigation_error")
+                logger.error(
+                    "websocket_investigation_failed session_id=%s turn_id=%s "
+                    "duration_ms=%.1f error_type=%s",
                     current_session.session_id,
+                    turn_id,
                     (time.perf_counter() - investigation_started_at) * 1000,
+                    type(error).__name__,
                 )
                 await websocket.send_json(
                     {
@@ -261,20 +328,20 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     (time.perf_counter() - investigation_started_at) * 1000,
                 )
                 try:
-                    save_conversation_message(
-                        parsed_session_id,
-                        "user",
-                        question,
+                    complete_conversation_turn(
+                        parsed_session_id, turn_id, lease_owner_token, answer
                     )
-                    save_conversation_message(
+                except asyncio.CancelledError:
+                    persist_turn_failure("FAILED", "completion_cancelled")
+                    raise
+                except Exception as error:
+                    persist_turn_failure("FAILED", "completion_error")
+                    logger.error(
+                        "websocket_conversation_turn_completion_failed "
+                        "session_id=%s turn_id=%s error_type=%s",
                         parsed_session_id,
-                        "assistant",
-                        answer,
-                    )
-                except Exception:
-                    logger.exception(
-                        "websocket_conversation_history_save_failed session_id=%s",
-                        parsed_session_id,
+                        turn_id,
+                        type(error).__name__,
                     )
                     await websocket.send_json(
                         {
@@ -288,13 +355,26 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     continue
 
                 logger.info(
-                    "websocket_conversation_messages_saved session_id=%s",
+                    "websocket_conversation_turn_completed session_id=%s turn_id=%s",
                     parsed_session_id,
+                    turn_id,
                 )
+                try:
+                    await asyncio.to_thread(
+                        update_conversation_summary, parsed_session_id
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "websocket_conversation_summary_update_failed "
+                        "session_id=%s turn_id=%s error_type=%s",
+                        parsed_session_id,
+                        turn_id,
+                        type(error).__name__,
+                    )
                 logger.info(
-                    "websocket_answer_ready session_id=%s answer=%r",
+                    "websocket_answer_ready session_id=%s turn_id=%s",
                     parsed_session_id,
-                    answer,
+                    turn_id,
                 )
                 await websocket.send_json(
                     {

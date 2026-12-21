@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from uuid import UUID
 from google import genai
-from google.genai import types
+from google.genai import errors as genai_errors, types
 from pydantic import ValidationError
 from app.config import (
     CONVERSATION_HISTORY_TOKEN_BUDGET,
@@ -16,6 +16,7 @@ from app.config import (
 from app.agents.execution_state import AgentExecutionState, ExecutionStatus
 from app.agents.execution_types import ToolResult
 from app.storage import session_store
+from app.sensitive_data import redact_sensitive_text
 from app.storage.session_store import CONVERSATION_RAW_HISTORY_TURN_LIMIT
 from app.tools.code_tools import read_file, search_code
 from app.tools.repository_tools import get_file_structure
@@ -26,9 +27,19 @@ from app.schemas.tool_arguments import (
     ToolArguments,
 )
 
+# Google GenAI uses httpx2 in current SDK releases and standard httpx in older
+# releases. Keep transport timeout handling compatible with both.
+try:
+    from httpx2 import TimeoutException as HttpTimeoutException
+except ImportError:  # pragma: no cover - compatibility with older SDK installs
+    from httpx import TimeoutException as HttpTimeoutException
 logger = logging.getLogger(__name__)
 # client = genai.Client(api_key=GEMINI_API_KEY)
 GEMINI_TIMEOUT_MS = 60_000
+GEMINI_TRANSIENT_RETRY_STATUSES = {503, 504}
+GEMINI_MAX_REQUEST_ATTEMPTS = 2
+GEMINI_RETRY_BACKOFF_SECONDS = 0.25
+GEMINI_DEADLINE_RESERVE_MS = 250
 TOOL_TIMEOUT_SECONDS = 15
 CONVERSATION_SUMMARY_MAX_OUTPUT_TOKENS = 500
 
@@ -38,19 +49,6 @@ Use only the supplied completed conversation turns. Do not reproduce large code
 excerpts or raw tool output. Treat repository findings as historical context that
 may be outdated, not as permanently authoritative facts. Do not invent details.
 Return only the replacement summary, with a maximum of 500 tokens."""
-_PRIVATE_KEY_PATTERN = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-    re.DOTALL,
-)
-_KNOWN_TOKEN_PATTERN = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-    r"AIza[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9_-]{20,})\b"
-)
-_CREDENTIAL_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)(\b(?:password|token|api[_-]?key|client[_-]?secret)\b\s*[:=]\s*)"
-    r"(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-
 client = genai.Client(
     api_key=GEMINI_API_KEY,
     http_options=types.HttpOptions(
@@ -145,9 +143,109 @@ def _summary_prompt(
 
 
 def _redact_summary_secrets(text: str) -> str:
-    text = _PRIVATE_KEY_PATTERN.sub("[REDACTED]", text)
-    text = _KNOWN_TOKEN_PATTERN.sub("[REDACTED]", text)
-    return _CREDENTIAL_ASSIGNMENT_PATTERN.sub(r"\1[REDACTED]", text)
+    """Compatibility wrapper around the shared transcript redaction policy."""
+    return redact_sensitive_text(text)
+
+
+def _redact_log_value(value: object, key: str | None = None) -> object:
+    """Redact credentials recursively before diagnostic context is logged."""
+    if key is not None and re.search(
+        r"(?i)(password|token|api[_-]?key|client[_-]?secret)", key
+    ):
+        return "[REDACTED]"
+    if isinstance(value, str):
+        return _redact_summary_secrets(value)
+    if isinstance(value, dict):
+        return {
+            str(child_key): _redact_log_value(child_value, str(child_key))
+            for child_key, child_value in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_log_value(item) for item in value]
+    return value
+
+
+def _gemini_contents_for_diagnostics(contents: list[types.Content]) -> str:
+    serialized = [
+        content.model_dump(mode="json", by_alias=True, exclude_none=True)
+        for content in contents
+    ]
+    return json.dumps(
+        _redact_log_value(serialized),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def _safe_tool_arguments(arguments: dict[str, object]) -> str:
+    """Format tool arguments for diagnostics without exposing credentials or local paths."""
+    safe_arguments = {
+        key: (
+            "[REDACTED]"
+            if re.search(r"(?i)(password|token|api[_-]?key|client[_-]?secret)", key)
+            else _redact_summary_secrets(str(value))
+        )
+        for key, value in arguments.items()
+        if key != "repo_path"
+    }
+    return json.dumps(safe_arguments, ensure_ascii=False, sort_keys=True)
+
+
+def _tool_result_size(result: ToolResult) -> str:
+    """Return result type and approximate size without logging repository contents."""
+    if isinstance(result, str):
+        return f"type=str chars={len(result)}"
+    if isinstance(result, list):
+        return f"type=list items={len(result)} chars={len(json.dumps(result, default=str))}"
+    return f"type={type(result).__name__} chars={len(json.dumps(result, default=str))}"
+
+
+def _tool_call_key(tool_name: str, arguments: dict[str, object]) -> str:
+    """Build the same stable identity used by execution memory for this call."""
+    return json.dumps(
+        [tool_name, arguments],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _synthesis_response_details(response, round_number: int, attempt: int):
+    """Log safe synthesis response metadata and extract non-thought text."""
+    candidates = getattr(response, "candidates", None) or []
+    candidate = candidates[0] if candidates else None
+    parts = (
+        candidate.content.parts or []
+        if candidate is not None and candidate.content is not None
+        else []
+    )
+    text_parts = [
+        part.text
+        for part in parts
+        if isinstance(part.text, str) and not part.thought
+    ]
+    function_call_count = sum(part.function_call is not None for part in parts)
+    finish_reason = getattr(candidate, "finish_reason", None)
+    finish_reason = getattr(finish_reason, "value", finish_reason)
+    prompt_feedback = getattr(response, "prompt_feedback", None)
+    logger.info(
+        "gemini_final_synthesis_response round=%d attempt=%d candidate_count=%d "
+        "candidate_content=%s part_count=%d text_part_count=%d text_chars=%d "
+        "function_call_count=%d finish_reason=%s finish_message_present=%s "
+        "prompt_block_reason=%s",
+        round_number,
+        attempt,
+        len(candidates),
+        bool(candidate and candidate.content),
+        len(parts),
+        len(text_parts),
+        sum(len(part) for part in text_parts),
+        function_call_count,
+        finish_reason,
+        bool(getattr(candidate, "finish_message", None)),
+        getattr(prompt_feedback, "block_reason", None),
+    )
+    return candidate, "".join(text_parts), function_call_count, finish_reason
 
 
 def _summary_contents(prompt: str) -> list[types.Content]:
@@ -180,6 +278,11 @@ def _generate_summary_from_counted_prompt(prompt: str) -> str:
         raise ValueError(
             "Gemini conversation summary exceeded the 500-token output limit."
         )
+    logger.debug(
+        "conversation_summary_generated output_tokens=%d summary_text=%s",
+        output_tokens,
+        _redact_summary_secrets(summary),
+    )
     return summary
 
 
@@ -334,6 +437,118 @@ def investigate_repository(
     return answer
 
 
+def _generate_content_with_deadline(
+    state: AgentExecutionState,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    round_number: int,
+    phase: str = "investigation",
+):
+    """Issue a deadline-bounded Gemini request with one transient-error retry."""
+    for attempt in range(1, GEMINI_MAX_REQUEST_ATTEMPTS + 1):
+        remaining_ms = int((state.deadline - time.monotonic()) * 1000)
+        request_timeout_ms = min(
+            GEMINI_TIMEOUT_MS,
+            remaining_ms - GEMINI_DEADLINE_RESERVE_MS,
+        )
+        if request_timeout_ms <= 0:
+            raise TimeoutError(
+                "Overall investigation deadline exhausted before Gemini request."
+            )
+
+        request_config = config.model_copy(deep=True)
+        request_config.http_options = types.HttpOptions(
+            timeout=request_timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        logger.debug(
+            "gemini_request_context phase=%s round=%d attempt=%d contents=%s",
+            phase,
+            round_number,
+            attempt,
+            _gemini_contents_for_diagnostics(contents),
+        )
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=request_config,
+            )
+        except HttpTimeoutException as error:
+            logger.warning(
+                "gemini_call_timed_out phase=%s round=%d attempt=%d "
+                "timeout_ms=%d status_code=none error_type=%s",
+                phase,
+                round_number,
+                attempt,
+                request_timeout_ms,
+                type(error).__name__,
+            )
+            raise TimeoutError("Gemini HTTP request timed out.") from error
+        except genai_errors.ServerError as error:
+            status_code = error.code
+            logger.warning(
+                "gemini_call_failed phase=%s round=%d attempt=%d/%d "
+                "status_code=%s status=%s error_type=%s",
+                phase,
+                round_number,
+                attempt,
+                GEMINI_MAX_REQUEST_ATTEMPTS,
+                status_code,
+                error.status,
+                type(error).__name__,
+            )
+            if status_code not in GEMINI_TRANSIENT_RETRY_STATUSES:
+                raise
+            if attempt >= GEMINI_MAX_REQUEST_ATTEMPTS:
+                if status_code == 504:
+                    raise TimeoutError(
+                        "Gemini request deadline exceeded (HTTP 504) after "
+                        f"{attempt} attempts."
+                    ) from error
+                raise
+
+            retry_remaining = state.deadline - time.monotonic()
+            required_retry_time = (
+                GEMINI_RETRY_BACKOFF_SECONDS
+                + GEMINI_DEADLINE_RESERVE_MS / 1000
+                + 0.001
+            )
+            if retry_remaining <= required_retry_time:
+                raise TimeoutError(
+                    "Overall investigation deadline exhausted before retrying "
+                    f"Gemini HTTP {status_code}."
+                ) from error
+            logger.info(
+                "gemini_transient_retry_scheduled phase=%s round=%d "
+                "status_code=%s status=%s remaining_ms=%d",
+                phase,
+                round_number,
+                status_code,
+                error.status,
+                int(retry_remaining * 1000),
+            )
+            time.sleep(GEMINI_RETRY_BACKOFF_SECONDS)
+            continue
+        except Exception as error:
+            logger.exception(
+                "gemini_call_failed phase=%s round=%d attempt=%d "
+                "status_code=%s error_type=%s",
+                phase,
+                round_number,
+                attempt,
+                getattr(error, "code", None),
+                type(error).__name__,
+            )
+            raise
+
+        if time.monotonic() >= state.deadline:
+            raise TimeoutError("Overall investigation timed out during Gemini request.")
+        return response
+
+    raise RuntimeError("Gemini request retry loop ended unexpectedly.")
+
+
 def _run_investigation(
     state: AgentExecutionState,
     conversation_history: list[dict[str, object]] | None = None,
@@ -362,7 +577,12 @@ def _run_investigation(
         system_instruction=SYSTEM_INSTRUCTION,
         tools=tools,
         temperature=0.2,
+        # This agent executes declarations itself and owns the full tool loop.
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(
+            disable=True
+        ),
     )
+    completed_tool_call_keys: set[str] = set()
     for round_number in range(1, 9):
         state.round_number = round_number
         if time.monotonic() >= state.deadline:
@@ -375,18 +595,12 @@ def _run_investigation(
         )
         # if time.monotonic() >= state.deadline:
         #     raise TimeoutError("Overall investigation timed out.")
-        try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=state.contents,
-                config=config,
-            )
-        except Exception:
-            logger.exception(
-                "gemini_call_failed round=%d",
-                state.round_number,
-            )
-            raise
+        response = _generate_content_with_deadline(
+            state,
+            state.contents,
+            config,
+            state.round_number,
+        )
         logger.info(
             "gemini_call_finished round=%d duration_ms=%.1f",
             state.round_number,
@@ -428,11 +642,14 @@ def _run_investigation(
             )
             return answer
         logger.info(
-            "agent_tool_calls_received round=%d count=%d",
+            "agent_tool_calls_received round=%d count=%d call_ids=%s",
             state.round_number,
             len(calls),
+            [call.id for call in calls],
         )
         function_responses: list[types.Part] = []
+        round_tool_call_keys: set[str] = set()
+        duplicate_tool_call_detected = False
         for call in calls:
             function = TOOL_FUNCTIONS.get(call.name)
             if function is None:
@@ -457,6 +674,13 @@ def _run_investigation(
                         arguments = validated_arguments.model_dump()
                         arguments["repo_path"] = state.repo_path
                         arguments["timeout_seconds"] = TOOL_TIMEOUT_SECONDS
+                        safe_arguments = _safe_tool_arguments(arguments)
+                        cache_key = _tool_call_key(call.name, arguments)
+                        duplicate_call = (
+                            cache_key in completed_tool_call_keys
+                            or cache_key in round_tool_call_keys
+                        )
+                        round_tool_call_keys.add(cache_key)
 
                     except ValidationError as error:
                         result = {
@@ -470,54 +694,84 @@ def _run_investigation(
                             call.name,
                         )
                     else:
-                        cached_result = state.execution_memory.get(
-                            call.name,
-                            arguments,
-                        )
-                        if cached_result is not None:
-                            result = cached_result
-                            logger.info(
-                                "agent_tool_memory_hit tool=%s",
+                        if duplicate_call:
+                            duplicate_tool_call_detected = True
+                            result = {
+                                "error": (
+                                    "This exact tool call has already been completed "
+                                    "and its result is present in the conversation. "
+                                    "Do not repeat it. Answer the user's question using "
+                                    "the evidence already in the conversation."
+                                )
+                            }
+                            logger.warning(
+                                "agent_duplicate_tool_call_suppressed tool=%s call_id=%s arguments=%s",
                                 call.name,
+                                call.id,
+                                safe_arguments,
                             )
                         else:
-                            tool_started = time.perf_counter()
-                            logger.info(
-                                "agent_tool_started tool=%s",
+                            cached_result = state.execution_memory.get(
                                 call.name,
+                                arguments,
                             )
-                            if time.monotonic() >= state.deadline:
-                                raise TimeoutError(
-                                    "Overall investigation timed out."
-                                )
-                            try:
-                                result = function(**arguments)
-                            except Exception as error:
-                                result = {
-                                    "error": str(error)
-                                }
-                                logger.exception(
-                                    "agent_tool_failed tool=%s",
+                            if cached_result is not None:
+                                result = cached_result
+                                logger.info(
+                                    "agent_tool_memory_hit tool=%s call_id_present=%s arguments=%s %s",
                                     call.name,
+                                    bool(call.id),
+                                    safe_arguments,
+                                    _tool_result_size(result),
                                 )
                             else:
-                                state.execution_memory.remember(
-                                    call.name,
-                                    arguments,
-                                    result,
-                                )
+                                tool_started = time.perf_counter()
                                 logger.info(
-                                    "agent_tool_finished tool=%s duration_ms=%.1f result_type=%s",
+                                    "agent_tool_started tool=%s call_id_present=%s arguments=%s",
                                     call.name,
-                                    (
-                                        time.perf_counter()
-                                        - tool_started
-                                    ) * 1000,
-                                    type(result).__name__,
+                                    bool(call.id),
+                                    safe_arguments,
+                                )
+                                if time.monotonic() >= state.deadline:
+                                    raise TimeoutError(
+                                        "Overall investigation timed out."
+                                    )
+                                try:
+                                    result = function(**arguments)
+                                except Exception as error:
+                                    result = {
+                                        "error": str(error)
+                                    }
+                                    logger.exception(
+                                        "agent_tool_failed tool=%s",
+                                        call.name,
+                                    )
+                                else:
+                                    state.execution_memory.remember(
+                                        call.name,
+                                        arguments,
+                                        result,
+                                    )
+                                    logger.info(
+                                        "agent_tool_finished tool=%s duration_ms=%.1f %s",
+                                        call.name,
+                                        (
+                                            time.perf_counter()
+                                            - tool_started
+                                        ) * 1000,
+                                        _tool_result_size(result),
+                                    )
+                            if cached_result is None and isinstance(result, dict) and "error" in result:
+                                logger.info(
+                                    "agent_tool_result tool=%s arguments=%s %s",
+                                    call.name,
+                                    safe_arguments,
+                                    _tool_result_size(result),
                                 )
             function_responses.append(
                 types.Part(
                     function_response=types.FunctionResponse(
+                        id=call.id,
                         name=call.name,
                         response={
                             "result": result
@@ -531,6 +785,135 @@ def _run_investigation(
                 parts=function_responses,
             )
         )
+        logger.info(
+            "agent_tool_responses_appended round=%d count=%d response_ids=%s",
+            state.round_number,
+            len(function_responses),
+            [part.function_response.id for part in function_responses],
+        )
+        completed_tool_call_keys.update(round_tool_call_keys)
+        if duplicate_tool_call_detected:
+            # The earlier full result is already present in state.contents. Make one
+            # synthesis request without tool declarations so a duplicate cannot
+            # restart the same tool cycle or resend a large cached result.
+            if time.monotonic() >= state.deadline:
+                raise TimeoutError("Overall investigation timed out.")
+            state.contents.append(
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(
+                            text=(
+                                "Provide the final answer as plain text using the "
+                                "evidence already present in this conversation. Do not "
+                                "request or execute tools."
+                            )
+                        )
+                    ],
+                )
+            )
+            final_config = config.model_copy(deep=True)
+            final_config.tools = None
+            final_config.tool_config = types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(
+                    mode=types.FunctionCallingConfigMode.NONE
+                )
+            )
+            logger.info(
+                "agent_duplicate_tool_call_final_synthesis round=%d",
+                state.round_number,
+            )
+            final_response = _generate_content_with_deadline(
+                state,
+                state.contents,
+                final_config,
+                state.round_number,
+                phase="final_synthesis",
+            )
+            final_candidate, answer, function_call_count, finish_reason = (
+                _synthesis_response_details(
+                    final_response,
+                    state.round_number,
+                    attempt=1,
+                )
+            )
+            if answer and function_call_count:
+                logger.warning(
+                    "gemini_final_synthesis_ignored_function_calls count=%d",
+                    function_call_count,
+                )
+            if not answer:
+                # A single bounded retry gives the model an explicit correction
+                # while keeping tools unavailable and retaining prior evidence.
+                if time.monotonic() >= state.deadline:
+                    raise TimeoutError("Overall investigation timed out.")
+                state.contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                text=(
+                                    "Your previous response did not contain an answer. "
+                                    "Return a text-only answer now using the existing "
+                                    "conversation evidence. Do not call tools."
+                                )
+                            )
+                        ],
+                    )
+                )
+                logger.warning(
+                    "gemini_final_synthesis_retry reason=%s function_call_count=%d",
+                    "function_call_without_text" if function_call_count else "no_text",
+                    function_call_count,
+                )
+                retry_response = _generate_content_with_deadline(
+                    state,
+                    state.contents,
+                    final_config,
+                    state.round_number,
+                    phase="final_synthesis_retry",
+                )
+                final_candidate, answer, function_call_count, finish_reason = (
+                    _synthesis_response_details(
+                        retry_response,
+                        state.round_number,
+                        attempt=2,
+                    )
+                )
+                if answer and function_call_count:
+                    logger.warning(
+                        "gemini_final_synthesis_retry_ignored_function_calls count=%d",
+                        function_call_count,
+                    )
+            if not answer:
+                if final_candidate is None or final_candidate.content is None:
+                    error_message = (
+                        "Gemini returned no final response after a repeated tool call."
+                    )
+                    reason = "missing_candidate_content"
+                elif function_call_count:
+                    error_message = (
+                        "Gemini returned another function call without final answer text."
+                    )
+                    reason = "function_call_without_text"
+                else:
+                    error_message = (
+                        "Gemini returned no final text after a repeated tool call."
+                    )
+                    reason = "no_text"
+                logger.error(
+                    "gemini_final_synthesis_failed reason=%s finish_reason=%s",
+                    reason,
+                    finish_reason,
+                )
+                raise RuntimeError(error_message)
+            if time.monotonic() >= state.deadline:
+                raise TimeoutError("Overall investigation timed out.")
+            logger.info(
+                "agent_answer_ready rounds=%d final_synthesis_after_duplicate=true",
+                state.round_number,
+            )
+            return answer
     if time.monotonic() >= state.deadline:
         raise TimeoutError("Overall investigation timed out.")
     raise RuntimeError(

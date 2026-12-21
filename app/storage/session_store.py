@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7,27 +8,75 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from app.schemas.session import RepositoryStatus, SessionResponse, SessionStatus
+from app.sensitive_data import redact_sensitive_text
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATABASE_PATH = BASE_DIR / "data" / "sessions.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 CONVERSATION_TURN_LEASE_DURATION = timedelta(minutes=5)
 CONVERSATION_HISTORY_TURN_LIMIT = int(
     os.getenv("CONVERSATION_HISTORY_TURN_LIMIT", "10")
 )
 CONVERSATION_RAW_HISTORY_TURN_LIMIT = 4
+SQLITE_BUSY_TIMEOUT_MS = 10_000
+SESSION_INACTIVITY_TIMEOUT_SECONDS = int(
+    os.getenv("SESSION_INACTIVITY_TIMEOUT_SECONDS", str(24 * 60 * 60))
+)
+if SESSION_INACTIVITY_TIMEOUT_SECONDS <= 0:
+    raise ValueError("SESSION_INACTIVITY_TIMEOUT_SECONDS must be positive.")
 
 
 def _connect() -> sqlite3.Connection:
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE_PATH, timeout=10)
+    connection = sqlite3.connect(
+        DATABASE_PATH,
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000,
+    )
     connection.row_factory = sqlite3.Row
+    connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
+def _enable_wal_mode(connection: sqlite3.Connection) -> None:
+    """Enable WAL before any migration transaction, tolerating a concurrent initializer."""
+    if connection.in_transaction:
+        raise RuntimeError("SQLite journal mode must be configured outside a transaction.")
+    retry_deadline = time.monotonic() + SQLITE_BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            row = connection.execute("PRAGMA journal_mode = WAL").fetchone()
+        except sqlite3.OperationalError as error:
+            error_code = getattr(error, "sqlite_errorcode", None)
+            lock_error = error_code in {
+                getattr(sqlite3, "SQLITE_BUSY", -1),
+                getattr(sqlite3, "SQLITE_LOCKED", -2),
+            } or "locked" in str(error).lower() or "busy" in str(error).lower()
+            if not lock_error:
+                raise
+            try:
+                current = connection.execute("PRAGMA journal_mode").fetchone()
+            except sqlite3.OperationalError:
+                current = None
+            if current is not None and str(current[0]).lower() == "wal":
+                return
+            if time.monotonic() >= retry_deadline:
+                raise
+            time.sleep(0.01)
+            continue
+        if row is not None and str(row[0]).lower() == "wal":
+            return
+        current = connection.execute("PRAGMA journal_mode").fetchone()
+        if current is not None and str(current[0]).lower() == "wal":
+            return
+        raise RuntimeError("SQLite could not enable WAL journal mode safely.")
+
+
 def _initialize_database(connection: sqlite3.Connection) -> None:
+    # journal_mode is persistent database state and cannot be changed from an
+    # active transaction. Configure it before the existing migration logic.
+    _enable_wal_mode(connection)
     current_version = connection.execute("PRAGMA user_version").fetchone()[0]
     if current_version > SCHEMA_VERSION:
         raise RuntimeError(
@@ -63,6 +112,11 @@ def _initialize_database(connection: sqlite3.Connection) -> None:
         if current_version < 2:
             _create_conversation_summaries_table(connection)
             connection.execute("PRAGMA user_version = 2")
+            current_version = 2
+
+        if current_version < 3:
+            _migrate_session_activity_column(connection)
+            connection.execute("PRAGMA user_version = 3")
         connection.commit()
     except Exception:
         connection.rollback()
@@ -237,6 +291,21 @@ def _create_conversation_summaries_table(connection: sqlite3.Connection) -> None
         )
         """
     )
+
+
+def _migrate_session_activity_column(connection: sqlite3.Connection) -> None:
+    columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "last_activity_at" not in columns:
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN last_activity_at TEXT"
+        )
+    connection.execute(
+        "UPDATE sessions SET last_activity_at = created_at "
+        "WHERE last_activity_at IS NULL OR last_activity_at = ''"
+    )
 def save_conversation_message(
     session_id: UUID,
     role: str,
@@ -347,7 +416,17 @@ def begin_conversation_turn(session_id: UUID, question: str) -> tuple[UUID, UUID
                 """INSERT INTO conversation_messages
                    (message_id, session_id, turn_id, role, content, created_at)
                    VALUES (?, ?, ?, 'user', ?, ?)""",
-                (str(message_id), str(session_id), str(turn_id), question, now_text),
+                (
+                    str(message_id),
+                    str(session_id),
+                    str(turn_id),
+                    redact_sensitive_text(question),
+                    now_text,
+                ),
+            )
+            connection.execute(
+                "UPDATE sessions SET last_activity_at = ? WHERE session_id = ?",
+                (now_text, str(session_id)),
             )
             connection.commit()
         except Exception:
@@ -387,7 +466,13 @@ def complete_conversation_turn(
                 """INSERT INTO conversation_messages
                    (message_id, session_id, turn_id, role, content, created_at)
                    VALUES (?, ?, ?, 'assistant', ?, ?)""",
-                (str(message_id), str(session_id), str(turn_id), answer, now_text),
+                (
+                    str(message_id),
+                    str(session_id),
+                    str(turn_id),
+                    redact_sensitive_text(answer),
+                    now_text,
+                ),
             )
             updated = connection.execute(
                 """UPDATE conversation_turns
@@ -399,6 +484,10 @@ def complete_conversation_turn(
             )
             if updated.rowcount != 1:
                 raise RuntimeError("The conversation turn could not be completed.")
+            connection.execute(
+                "UPDATE sessions SET last_activity_at = ? WHERE session_id = ?",
+                (now_text, str(session_id)),
+            )
             connection.commit()
         except Exception:
             connection.rollback()
@@ -736,7 +825,7 @@ def save_conversation_summary(
                          conversation_summaries.last_covered_turn_sequence""",
                 (
                     str(session_id),
-                    summary_text,
+                    redact_sensitive_text(summary_text),
                     str(last_covered_turn_id),
                     last_covered_turn_sequence,
                     now_text,
@@ -756,10 +845,17 @@ def create_session(github_url: str) -> SessionResponse:
         _initialize_database(connection)
         connection.execute(
             """
-            INSERT INTO sessions (session_id, github_url, status, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO sessions
+                (session_id, github_url, status, created_at, last_activity_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (str(session_id), github_url, SessionStatus.ACTIVE.value, created_at.isoformat()),
+            (
+                str(session_id),
+                github_url,
+                SessionStatus.ACTIVE.value,
+                created_at.isoformat(),
+                created_at.isoformat(),
+            ),
         )
 
     return SessionResponse(
@@ -812,3 +908,69 @@ def get_session(session_id: UUID) -> Optional[SessionResponse]:
         local_repository_path=row["local_repository_path"],
         created_at=datetime.fromisoformat(row["created_at"]),
     )
+
+
+def expire_inactive_sessions(
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Mark inactive sessions EXPIRED, preserving all associated records.
+
+    The selection and status update share a short BEGIN IMMEDIATE transaction,
+    serializing expiry with accepted turns and successful turn completion.
+    Sessions with a currently valid pending turn are left active.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    current_time = current_time.astimezone(timezone.utc)
+    cutoff = current_time - timedelta(seconds=SESSION_INACTIVITY_TIMEOUT_SECONDS)
+    now_text = current_time.isoformat()
+
+    eligible_sessions = """SELECT session.session_id
+        FROM sessions AS session
+        WHERE session.status = 'ACTIVE'
+          AND julianday(COALESCE(NULLIF(session.last_activity_at, ''), session.created_at))
+              <= julianday(?)
+          AND NOT EXISTS (
+              SELECT 1 FROM conversation_turns AS turn
+              WHERE turn.session_id = session.session_id
+                AND turn.status = 'PENDING'
+                AND turn.lease_owner_token IS NOT NULL
+                AND turn.lease_owner_token <> ''
+                AND julianday(turn.lease_expires_at) > julianday(?)
+          )"""
+
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            session_ids = [
+                UUID(row["session_id"])
+                for row in connection.execute(
+                    eligible_sessions,
+                    (cutoff.isoformat(), now_text),
+                ).fetchall()
+            ]
+            if session_ids:
+                connection.execute(
+                    f"""UPDATE sessions
+                        SET status = 'EXPIRED'
+                        WHERE session_id IN ({','.join('?' for _ in session_ids)})
+                          AND status = 'ACTIVE'
+                          AND julianday(COALESCE(NULLIF(last_activity_at, ''), created_at))
+                              <= julianday(?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM conversation_turns AS turn
+                              WHERE turn.session_id = sessions.session_id
+                                AND turn.status = 'PENDING'
+                                AND turn.lease_owner_token IS NOT NULL
+                                AND turn.lease_owner_token <> ''
+                                AND julianday(turn.lease_expires_at) > julianday(?)
+                          )""",
+                    (*[str(session_id) for session_id in session_ids], cutoff.isoformat(), now_text),
+                )
+            connection.commit()
+            return session_ids
+        except Exception:
+            connection.rollback()
+            raise

@@ -1,6 +1,11 @@
 .env
+.env.*
+!.env.example
 __pycache__/
 *.py[cod]
 venv/
 repositories/
 logs/
+*.db
+*.sqlite
+*.sqlite3

@@ -1,5 +1,7 @@
 import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
+import os
 import time
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
@@ -33,13 +35,59 @@ from app.storage.session_store import (
     get_recent_conversation_messages,
     get_conversation_summary,
     get_session,
+    expire_inactive_sessions,
     update_repository_status,
 )
+
+
+SESSION_EXPIRY_CHECK_INTERVAL_SECONDS = int(
+    os.getenv("SESSION_EXPIRY_CHECK_INTERVAL_SECONDS", "900")
+)
+if SESSION_EXPIRY_CHECK_INTERVAL_SECONDS <= 0:
+    raise ValueError("SESSION_EXPIRY_CHECK_INTERVAL_SECONDS must be positive.")
+
+
+async def _periodic_session_expiry() -> None:
+    while True:
+        try:
+            expired_sessions = await asyncio.to_thread(expire_inactive_sessions)
+            if expired_sessions:
+                logger.info(
+                    "session_expiry_run_completed expired_session_count=%d",
+                    len(expired_sessions),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("session_expiry_run_failed")
+        await asyncio.sleep(SESSION_EXPIRY_CHECK_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    expiry_task = asyncio.create_task(
+        _periodic_session_expiry(),
+        name="session-expiry",
+    )
+    application.state.session_expiry_task = expiry_task
+    logger.info(
+        "session_expiry_task_started interval_seconds=%d",
+        SESSION_EXPIRY_CHECK_INTERVAL_SECONDS,
+    )
+    try:
+        yield
+    finally:
+        expiry_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await expiry_task
+        logger.info("session_expiry_task_stopped")
+
 
 app = FastAPI(
     title="Codebase Investigation Agent",
     description="An AI agent that investigates GitHub repositories",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 INVESTIGATION_TIMEOUT_SECONDS = 120

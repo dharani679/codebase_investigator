@@ -72,13 +72,15 @@ def test_version_two_migration_preserves_sessions_and_backfills_activity(
         session_store._initialize_database(connection)
         row = connection.execute(
             """SELECT created_at, last_activity_at, status, repository_status,
-                      local_repository_path FROM sessions WHERE session_id = ?""",
+                      local_repository_path, expired_at
+               FROM sessions WHERE session_id = ?""",
             (str(session_id),),
         ).fetchone()
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 3
+    assert version == 4
     assert row["last_activity_at"] == created_at
+    assert row["expired_at"] is None
     assert row["created_at"] == created_at
     assert row["status"] == "ACTIVE"
     assert row["repository_status"] == "READY"

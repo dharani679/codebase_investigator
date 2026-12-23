@@ -50,6 +50,19 @@ def _session_and_turn_statuses(database_path, session_id):
     return session["status"], [turn["status"] for turn in turns]
 
 
+def test_new_session_has_no_expired_timestamp(isolated_database):
+    session = session_store.create_session("https://github.com/example/new-session")
+
+    with closing(session_store._connect()) as connection:
+        row = connection.execute(
+            "SELECT status, expired_at FROM sessions WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchone()
+
+    assert row["status"] == "ACTIVE"
+    assert row["expired_at"] is None
+
+
 def test_active_session_is_not_expired(isolated_database):
     session = session_store.create_session("https://github.com/example/active")
     now = datetime.now(timezone.utc)
@@ -59,6 +72,12 @@ def test_active_session_is_not_expired(isolated_database):
 
     assert session.session_id not in expired
     assert session_store.get_session(session.session_id).status == SessionStatus.ACTIVE
+    with closing(session_store._connect()) as connection:
+        expired_at = connection.execute(
+            "SELECT expired_at FROM sessions WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchone()["expired_at"]
+    assert expired_at is None
 
 
 def test_inactive_session_is_expired_without_deleting_related_records(
@@ -85,6 +104,12 @@ def test_inactive_session_is_expired_without_deleting_related_records(
 
     assert expired == [session.session_id]
     assert session_store.get_session(session.session_id).status == SessionStatus.EXPIRED
+    with closing(session_store._connect()) as connection:
+        expired_at = connection.execute(
+            "SELECT expired_at FROM sessions WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchone()["expired_at"]
+    assert expired_at == now.isoformat()
     assert [message["content"] for message in session_store.get_conversation_messages(session.session_id)] == [
         "Question remains stored",
         "Answer remains stored",
@@ -96,6 +121,14 @@ def test_inactive_session_is_expired_without_deleting_related_records(
         "EXPIRED",
         ["COMPLETED"],
     )
+
+    assert session_store.expire_inactive_sessions(now + timedelta(days=1)) == []
+    with closing(session_store._connect()) as connection:
+        repeated_expired_at = connection.execute(
+            "SELECT expired_at FROM sessions WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchone()["expired_at"]
+    assert repeated_expired_at == now.isoformat()
 
 
 def test_valid_pending_turn_prevents_session_expiry(isolated_database):

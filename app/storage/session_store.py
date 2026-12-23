@@ -13,7 +13,7 @@ from app.sensitive_data import redact_sensitive_text
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATABASE_PATH = BASE_DIR / "data" / "sessions.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 CONVERSATION_TURN_LEASE_DURATION = timedelta(minutes=5)
 CONVERSATION_HISTORY_TURN_LIMIT = int(
     os.getenv("CONVERSATION_HISTORY_TURN_LIMIT", "10")
@@ -25,6 +25,11 @@ SESSION_INACTIVITY_TIMEOUT_SECONDS = int(
 )
 if SESSION_INACTIVITY_TIMEOUT_SECONDS <= 0:
     raise ValueError("SESSION_INACTIVITY_TIMEOUT_SECONDS must be positive.")
+EXPIRED_SESSION_RETENTION_DAYS = int(
+    os.getenv("EXPIRED_SESSION_RETENTION_DAYS", "30")
+)
+if EXPIRED_SESSION_RETENTION_DAYS <= 0:
+    raise ValueError("EXPIRED_SESSION_RETENTION_DAYS must be positive.")
 
 
 def _connect() -> sqlite3.Connection:
@@ -117,6 +122,11 @@ def _initialize_database(connection: sqlite3.Connection) -> None:
         if current_version < 3:
             _migrate_session_activity_column(connection)
             connection.execute("PRAGMA user_version = 3")
+            current_version = 3
+
+        if current_version < 4:
+            _migrate_session_expired_at_column(connection)
+            connection.execute("PRAGMA user_version = 4")
         connection.commit()
     except Exception:
         connection.rollback()
@@ -306,6 +316,17 @@ def _migrate_session_activity_column(connection: sqlite3.Connection) -> None:
         "UPDATE sessions SET last_activity_at = created_at "
         "WHERE last_activity_at IS NULL OR last_activity_at = ''"
     )
+
+
+def _migrate_session_expired_at_column(connection: sqlite3.Connection) -> None:
+    columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "expired_at" not in columns:
+        connection.execute("ALTER TABLE sessions ADD COLUMN expired_at TEXT")
+
+
 def save_conversation_message(
     session_id: UUID,
     role: str,
@@ -443,14 +464,24 @@ def complete_conversation_turn(
     answer: str,
 ) -> None:
     """Atomically store the assistant answer and complete its owned turn."""
-    now = datetime.now(timezone.utc)
-    now_text = now.isoformat()
     message_id = uuid4()
 
     with closing(_connect()) as connection:
         _initialize_database(connection)
         connection.execute("BEGIN IMMEDIATE")
         try:
+            # Take the completion time after obtaining the write lock so time
+            # spent waiting is included in the turn lease validation.
+            now = datetime.now(timezone.utc)
+            now_text = now.isoformat()
+
+            session = connection.execute(
+                "SELECT status FROM sessions WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+            if session is None or session["status"] != SessionStatus.ACTIVE.value:
+                raise RuntimeError("An active session is required to complete a turn.")
+
             turn = connection.execute(
                 """SELECT lease_expires_at FROM conversation_turns
                    WHERE session_id = ? AND turn_id = ? AND lease_owner_token = ?
@@ -872,17 +903,55 @@ def update_repository_status(
     session_id: UUID,
     repository_status: RepositoryStatus,
     local_repository_path: str = "",
-) -> None:
-    with closing(_connect()) as connection, connection:
+) -> bool:
+    """Update repository state only while its owning session is active.
+
+    The immediate transaction serializes this update with session expiry, so a
+    clone completion cannot attach a path after the session becomes inactive.
+    """
+    with closing(_connect()) as connection:
         _initialize_database(connection)
-        connection.execute(
-            """
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            result = connection.execute(
+                """
             UPDATE sessions
             SET repository_status = ?, local_repository_path = ?
-            WHERE session_id = ?
+            WHERE session_id = ? AND status = 'ACTIVE'
             """,
-            (repository_status.value, local_repository_path, str(session_id)),
-        )
+                (repository_status.value, local_repository_path, str(session_id)),
+            )
+            connection.commit()
+            return result.rowcount == 1
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def claim_repository_clone(session_id: UUID) -> bool:
+    """Atomically claim a pending clone for an active session."""
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            result = connection.execute(
+                """UPDATE sessions
+                   SET repository_status = ?
+                   WHERE session_id = ?
+                     AND status = ?
+                     AND repository_status = ?""",
+                (
+                    RepositoryStatus.CLONING.value,
+                    str(session_id),
+                    SessionStatus.ACTIVE.value,
+                    RepositoryStatus.PENDING.value,
+                ),
+            )
+            connection.commit()
+            return result.rowcount == 1
+        except Exception:
+            connection.rollback()
+            raise
 
 
 def get_session(session_id: UUID) -> Optional[SessionResponse]:
@@ -954,7 +1023,7 @@ def expire_inactive_sessions(
             if session_ids:
                 connection.execute(
                     f"""UPDATE sessions
-                        SET status = 'EXPIRED'
+                        SET status = 'EXPIRED', expired_at = COALESCE(expired_at, ?)
                         WHERE session_id IN ({','.join('?' for _ in session_ids)})
                           AND status = 'ACTIVE'
                           AND julianday(COALESCE(NULLIF(last_activity_at, ''), created_at))
@@ -967,10 +1036,83 @@ def expire_inactive_sessions(
                                 AND turn.lease_owner_token <> ''
                                 AND julianday(turn.lease_expires_at) > julianday(?)
                           )""",
-                    (*[str(session_id) for session_id in session_ids], cutoff.isoformat(), now_text),
+                    (
+                        now_text,
+                        *[str(session_id) for session_id in session_ids],
+                        cutoff.isoformat(),
+                        now_text,
+                    ),
                 )
             connection.commit()
             return session_ids
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def purge_expired_sessions(now: datetime | None = None) -> int:
+    """Delete expired sessions past their retention period and their DB data.
+
+    Repository directories are intentionally not touched. Candidate selection
+    and deletion are serialized in one immediate transaction so retries and
+    concurrent cleanup calls are safe.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    current_time = current_time.astimezone(timezone.utc)
+    cutoff = current_time - timedelta(days=EXPIRED_SESSION_RETENTION_DAYS)
+    now_text = current_time.isoformat()
+    cutoff_text = cutoff.isoformat()
+
+    eligible_sessions = """SELECT session.session_id
+        FROM sessions AS session
+        WHERE session.status = 'EXPIRED'
+          AND session.expired_at IS NOT NULL
+          AND julianday(session.expired_at) <= julianday(?)
+          AND NOT EXISTS (
+              SELECT 1 FROM conversation_turns AS turn
+              WHERE turn.session_id = session.session_id
+                AND turn.status = 'PENDING'
+                AND turn.lease_owner_token IS NOT NULL
+                AND turn.lease_owner_token <> ''
+                AND julianday(turn.lease_expires_at) > julianday(?)
+          )"""
+
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            session_ids = [
+                row["session_id"]
+                for row in connection.execute(
+                    eligible_sessions,
+                    (cutoff_text, now_text),
+                ).fetchall()
+            ]
+
+            deleted_count = 0
+            for session_id in session_ids:
+                result = connection.execute(
+                    """DELETE FROM sessions
+                       WHERE session_id = ?
+                         AND status = 'EXPIRED'
+                         AND expired_at IS NOT NULL
+                         AND julianday(expired_at) <= julianday(?)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM conversation_turns AS turn
+                             WHERE turn.session_id = sessions.session_id
+                               AND turn.status = 'PENDING'
+                               AND turn.lease_owner_token IS NOT NULL
+                               AND turn.lease_owner_token <> ''
+                               AND julianday(turn.lease_expires_at) > julianday(?)
+                         )""",
+                    (session_id, cutoff_text, now_text),
+                )
+                deleted_count += result.rowcount
+
+            connection.commit()
+            return deleted_count
         except Exception:
             connection.rollback()
             raise

@@ -36,6 +36,8 @@ from app.storage.session_store import (
     get_conversation_summary,
     get_session,
     expire_inactive_sessions,
+    purge_expired_sessions,
+    claim_repository_clone,
     update_repository_status,
 )
 
@@ -60,6 +62,18 @@ async def _periodic_session_expiry() -> None:
             raise
         except Exception:
             logger.exception("session_expiry_run_failed")
+
+        try:
+            deleted_sessions = await asyncio.to_thread(purge_expired_sessions)
+            logger.info(
+                "expired_session_cleanup_completed deleted_session_count=%d",
+                deleted_sessions,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("expired_session_cleanup_failed")
+
         await asyncio.sleep(SESSION_EXPIRY_CHECK_INTERVAL_SECONDS)
 
 
@@ -91,6 +105,62 @@ app = FastAPI(
 )
 
 INVESTIGATION_TIMEOUT_SECONDS = 120
+WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS = int(
+    os.getenv("WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS", "10")
+)
+if WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS <= 0:
+    raise ValueError("WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS must be positive.")
+
+
+async def _monitor_websocket_session(
+    websocket: WebSocket,
+    session_id: UUID,
+    send_lock: asyncio.Lock,
+    connection_closed: asyncio.Event,
+) -> None:
+    while True:
+        await asyncio.sleep(WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS)
+        try:
+            session = await asyncio.to_thread(get_session, session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "websocket_session_status_check_failed session_id=%s", session_id
+            )
+            continue
+
+        if session is not None and session.status.value == "ACTIVE":
+            continue
+
+        reason = "Session not found." if session is None else "Session is no longer active."
+        async with send_lock:
+            if connection_closed.is_set():
+                return
+            connection_closed.set()
+            try:
+                await websocket.close(code=1008, reason=reason)
+            except (RuntimeError, WebSocketDisconnect):
+                logger.info(
+                    "websocket_session_close_after_status_change_failed session_id=%s",
+                    session_id,
+                )
+        return
+
+
+async def _send_websocket_json(
+    websocket: WebSocket,
+    payload: dict,
+    send_lock: asyncio.Lock,
+    connection_closed: asyncio.Event,
+) -> None:
+    async with send_lock:
+        if connection_closed.is_set():
+            return
+        try:
+            await websocket.send_json(payload)
+        except (RuntimeError, WebSocketDisconnect):
+            connection_closed.set()
 
 
 @app.middleware("http")
@@ -133,7 +203,12 @@ def health_check():
 
 
 def clone_repository_for_session(session_id: UUID, github_url: str) -> None:
-    update_repository_status(session_id, RepositoryStatus.CLONING)
+    if not claim_repository_clone(session_id):
+        logger.info(
+            "session_repository_clone_claim_rejected session_id=%s",
+            session_id,
+        )
+        return
     try:
         repository_path = clone_repository(github_url)
     except Exception:
@@ -188,42 +263,129 @@ async def session_websocket(websocket: WebSocket, session_id: str):
         await websocket.close(code=1008, reason="Session is not active.")
         return
 
+    send_lock = asyncio.Lock()
+    connection_closed = asyncio.Event()
     await websocket.accept()
-    await websocket.send_json(
+    await _send_websocket_json(
+        websocket,
         {
             "session_id": str(session.session_id),
             "repository_status": session.repository_status.value,
-        }
+        },
+        send_lock,
+        connection_closed,
     )
+    monitor_task = asyncio.create_task(
+        _monitor_websocket_session(
+            websocket, parsed_session_id, send_lock, connection_closed
+        ),
+        name=f"session-status-monitor-{parsed_session_id}",
+    )
+    receive_task = None
     try:
+        try:
+            conversation_history = await asyncio.to_thread(
+                get_recent_conversation_messages, parsed_session_id
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.error(
+                "websocket_conversation_history_load_failed "
+                "session_id=%s error_type=%s",
+                parsed_session_id,
+                type(error).__name__,
+            )
+            await _send_websocket_json(
+                websocket,
+                {
+                    "type": "error",
+                    "message": "Conversation history could not be loaded.",
+                },
+                send_lock,
+                connection_closed,
+            )
+            async with send_lock:
+                if not connection_closed.is_set():
+                    connection_closed.set()
+                    try:
+                        await websocket.close(
+                            code=1011,
+                            reason="Conversation history could not be loaded.",
+                        )
+                    except (RuntimeError, WebSocketDisconnect):
+                        pass
+            return
+
+        await _send_websocket_json(
+            websocket,
+            {
+                "type": "history",
+                "messages": [
+                    {"role": message["role"], "content": message["content"]}
+                    for message in conversation_history
+                ],
+            },
+            send_lock,
+            connection_closed,
+        )
+
         while True:
+            if connection_closed.is_set():
+                break
+            receive_task = asyncio.create_task(websocket.receive_json())
+            done, _ = await asyncio.wait(
+                {receive_task, monitor_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if monitor_task in done:
+                if not receive_task.done():
+                    receive_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await receive_task
+                receive_task = None
+                break
+
             try:
-                message = await websocket.receive_json()
+                message = receive_task.result()
             except ValueError:
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": "Message must be valid JSON.",
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
+                receive_task = None
                 continue
+            except WebSocketDisconnect:
+                break
+            receive_task = None
 
             if not isinstance(message, dict) or message.get("type") != "question":
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": 'Expected a message with type "question".',
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
 
             question = message.get("question")
             if not isinstance(question, str) or not question.strip():
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": "Question must be a non-empty string.",
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
             question = question.strip()
@@ -235,22 +397,28 @@ async def session_websocket(websocket: WebSocket, session_id: str):
 
             current_session = get_session(parsed_session_id)
             if current_session is None:
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": "Session not found.",
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
             if current_session.repository_status != RepositoryStatus.READY:
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": (
                             "Repository is not ready. "
                             f"Current status: {current_session.repository_status.value}."
                         ),
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
 
@@ -264,11 +432,14 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     parsed_session_id,
                     type(error).__name__,
                 )
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": str(error),
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
 
@@ -299,11 +470,14 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     parsed_session_id,
                     turn_id,
                 )
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": "Conversation history could not be loaded.",
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
                 continue
 
@@ -347,11 +521,14 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     (time.perf_counter() - investigation_started_at) * 1000,
                     type(error).__name__,
                 )
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": str(error),
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
             except Exception as error:
                 persist_turn_failure("FAILED", "investigation_error")
@@ -363,11 +540,14 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     (time.perf_counter() - investigation_started_at) * 1000,
                     type(error).__name__,
                 )
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "error",
                         "message": f"Repository investigation failed: {error}",
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
             else:
                 logger.info(
@@ -391,14 +571,17 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                         turn_id,
                         type(error).__name__,
                     )
-                    await websocket.send_json(
+                    await _send_websocket_json(
+                        websocket,
                         {
                             "type": "error",
                             "message": (
                                 "Investigation completed, but conversation "
                                 "history could not be saved."
                             ),
-                        }
+                        },
+                        send_lock,
+                        connection_closed,
                     )
                     continue
 
@@ -424,14 +607,26 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     parsed_session_id,
                     turn_id,
                 )
-                await websocket.send_json(
+                await _send_websocket_json(
+                    websocket,
                     {
                         "type": "response",
                         "answer": answer,
-                    }
+                    },
+                    send_lock,
+                    connection_closed,
                 )
     except WebSocketDisconnect:
         logger.info("session_websocket_disconnected session_id=%s", session.session_id)
+    finally:
+        connection_closed.set()
+        if receive_task is not None and not receive_task.done():
+            receive_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await receive_task
+        monitor_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor_task
 
 
 @app.post("/api/v1/investigate")

@@ -2,6 +2,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -13,8 +14,9 @@ from app.sensitive_data import redact_sensitive_text
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATABASE_PATH = BASE_DIR / "data" / "sessions.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 CONVERSATION_TURN_LEASE_DURATION = timedelta(minutes=5)
+REPOSITORY_CLONE_LEASE_DURATION = timedelta(minutes=5)
 CONVERSATION_HISTORY_TURN_LIMIT = int(
     os.getenv("CONVERSATION_HISTORY_TURN_LIMIT", "10")
 )
@@ -30,6 +32,15 @@ EXPIRED_SESSION_RETENTION_DAYS = int(
 )
 if EXPIRED_SESSION_RETENTION_DAYS <= 0:
     raise ValueError("EXPIRED_SESSION_RETENTION_DAYS must be positive.")
+
+
+@dataclass(frozen=True)
+class ConversationTurnDispatchClaim:
+    """Outcome of the atomic, one-use conversation-turn dispatch claim."""
+
+    execution_owner_token: UUID | None = None
+    rejection_reason: str | None = None
+    caller_owns_turn: bool = False
 
 
 def _connect() -> sqlite3.Connection:
@@ -127,6 +138,11 @@ def _initialize_database(connection: sqlite3.Connection) -> None:
         if current_version < 4:
             _migrate_session_expired_at_column(connection)
             connection.execute("PRAGMA user_version = 4")
+            current_version = 4
+
+        if current_version < 5:
+            _migrate_repository_clone_ownership_columns(connection)
+            connection.execute("PRAGMA user_version = 5")
         connection.commit()
     except Exception:
         connection.rollback()
@@ -327,6 +343,21 @@ def _migrate_session_expired_at_column(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE sessions ADD COLUMN expired_at TEXT")
 
 
+def _migrate_repository_clone_ownership_columns(
+    connection: sqlite3.Connection,
+) -> None:
+    columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "clone_owner_token" not in columns:
+        connection.execute("ALTER TABLE sessions ADD COLUMN clone_owner_token TEXT")
+    if "clone_lease_expires_at" not in columns:
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN clone_lease_expires_at TEXT"
+        )
+
+
 def save_conversation_message(
     session_id: UUID,
     role: str,
@@ -525,6 +556,101 @@ def complete_conversation_turn(
             raise
 
 
+def claim_conversation_turn_execution(
+    session_id: UUID,
+    turn_id: UUID,
+    lease_owner_token: UUID,
+) -> ConversationTurnDispatchClaim:
+    """Atomically rotate a pending turn's owner token for one dispatch.
+
+    The existing token is a one-use handoff credential. Rotating it inside the
+    transaction makes duplicate dispatches fail without adding schema state.
+    """
+    execution_owner_token = uuid4()
+
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = datetime.now(timezone.utc)
+            session = connection.execute(
+                "SELECT status FROM sessions WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+            if session is None:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="SESSION_NOT_FOUND"
+                )
+
+            turn = connection.execute(
+                """SELECT status, lease_owner_token, lease_expires_at
+                   FROM conversation_turns
+                   WHERE session_id = ? AND turn_id = ?""",
+                (str(session_id), str(turn_id)),
+            ).fetchone()
+            if turn is None:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="TURN_NOT_FOUND"
+                )
+
+            caller_owns_token = turn["lease_owner_token"] == str(lease_owner_token)
+            lease_is_valid = not _lease_has_expired(turn["lease_expires_at"], now)
+            if session["status"] != SessionStatus.ACTIVE.value:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="SESSION_INACTIVE",
+                    caller_owns_turn=(
+                        caller_owns_token
+                        and turn["status"] == "PENDING"
+                        and lease_is_valid
+                    ),
+                )
+            if turn["status"] != "PENDING":
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="TURN_NOT_PENDING"
+                )
+            if not caller_owns_token:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="OTHER_OWNER"
+                )
+            if not lease_is_valid:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="LEASE_EXPIRED",
+                    caller_owns_turn=False,
+                )
+
+            updated = connection.execute(
+                """UPDATE conversation_turns
+                   SET lease_owner_token = ?
+                   WHERE session_id = ? AND turn_id = ?
+                     AND lease_owner_token = ? AND status = 'PENDING'""",
+                (
+                    str(execution_owner_token),
+                    str(session_id),
+                    str(turn_id),
+                    str(lease_owner_token),
+                ),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                return ConversationTurnDispatchClaim(
+                    rejection_reason="CLAIM_RACE_LOST"
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    return ConversationTurnDispatchClaim(
+        execution_owner_token=execution_owner_token
+    )
+
+
 def fail_conversation_turn(
     session_id: UUID,
     turn_id: UUID,
@@ -535,28 +661,85 @@ def fail_conversation_turn(
     if status not in {"FAILED", "TIMED_OUT"}:
         raise ValueError("status must be 'FAILED' or 'TIMED_OUT'.")
 
-    now_text = datetime.now(timezone.utc).isoformat()
     with closing(_connect()) as connection:
         _initialize_database(connection)
         connection.execute("BEGIN IMMEDIATE")
         try:
+            now_text = datetime.now(timezone.utc).isoformat()
             updated = connection.execute(
                 """UPDATE conversation_turns
                    SET status = ?, completed_at = ?,
                        lease_owner_token = NULL, lease_expires_at = NULL
                    WHERE session_id = ? AND turn_id = ? AND lease_owner_token = ?
-                     AND status = 'PENDING'""",
+                     AND status = 'PENDING'
+                     AND lease_expires_at IS NOT NULL
+                     AND julianday(lease_expires_at) > julianday(?)""",
                 (
                     status,
                     now_text,
                     str(session_id),
                     str(turn_id),
                     str(lease_owner_token),
+                    now_text,
                 ),
             )
             if updated.rowcount != 1:
-                raise RuntimeError("Turn is not pending or the lease owner is invalid.")
+                raise RuntimeError(
+                    "Turn is not pending or the lease owner is invalid or expired."
+                )
             connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def recover_stale_conversation_turns(
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Mark pending turns with missing, malformed, or expired leases TIMED_OUT.
+
+    The candidate scan and conditional updates run under a short immediate
+    transaction. Each update repeats the stale-lease predicate so only turns
+    that still need recovery are changed.
+    """
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            current_time = now or datetime.now(timezone.utc)
+            if current_time.tzinfo is None:
+                current_time = current_time.replace(tzinfo=timezone.utc)
+            current_time = current_time.astimezone(timezone.utc)
+            now_text = current_time.isoformat()
+            stale_lease = """(
+                lease_owner_token IS NULL OR trim(lease_owner_token) = ''
+                OR lease_expires_at IS NULL OR trim(lease_expires_at) = ''
+                OR julianday(lease_expires_at) IS NULL
+                OR julianday(lease_expires_at) <= julianday(?)
+            )"""
+            candidates = connection.execute(
+                f"""SELECT turn_id FROM conversation_turns
+                    WHERE status = 'PENDING' AND {stale_lease}
+                    ORDER BY turn_sequence""",
+                (now_text,),
+            ).fetchall()
+
+            recovered_turn_ids: list[UUID] = []
+            for candidate in candidates:
+                turn_id = candidate["turn_id"]
+                updated = connection.execute(
+                    f"""UPDATE conversation_turns
+                        SET status = 'TIMED_OUT', completed_at = ?,
+                            lease_owner_token = NULL, lease_expires_at = NULL
+                        WHERE turn_id = ? AND status = 'PENDING'
+                          AND {stale_lease}""",
+                    (now_text, turn_id, now_text),
+                )
+                if updated.rowcount == 1:
+                    recovered_turn_ids.append(UUID(turn_id))
+
+            connection.commit()
+            return recovered_turn_ids
         except Exception:
             connection.rollback()
             raise
@@ -903,23 +1086,44 @@ def update_repository_status(
     session_id: UUID,
     repository_status: RepositoryStatus,
     local_repository_path: str = "",
+    owner_token: UUID | None = None,
 ) -> bool:
-    """Update repository state only while its owning session is active.
+    """Finish an owned clone attempt while its owning session is active.
 
-    The immediate transaction serializes this update with session expiry, so a
-    clone completion cannot attach a path after the session becomes inactive.
+    The owner and lease checks share the immediate transaction with the status
+    update, so stale attempts cannot finish or attach a path after expiry.
     """
+    if repository_status not in {RepositoryStatus.READY, RepositoryStatus.FAILED}:
+        return False
+    if owner_token is None:
+        return False
+
     with closing(_connect()) as connection:
         _initialize_database(connection)
         connection.execute("BEGIN IMMEDIATE")
         try:
+            now_text = datetime.now(timezone.utc).isoformat()
             result = connection.execute(
                 """
             UPDATE sessions
-            SET repository_status = ?, local_repository_path = ?
-            WHERE session_id = ? AND status = 'ACTIVE'
+            SET repository_status = ?, local_repository_path = ?,
+                clone_owner_token = NULL, clone_lease_expires_at = NULL
+            WHERE session_id = ?
+              AND status = ?
+              AND repository_status = ?
+              AND clone_owner_token = ?
+              AND clone_lease_expires_at IS NOT NULL
+              AND julianday(clone_lease_expires_at) > julianday(?)
             """,
-                (repository_status.value, local_repository_path, str(session_id)),
+                (
+                    repository_status.value,
+                    local_repository_path,
+                    str(session_id),
+                    SessionStatus.ACTIVE.value,
+                    RepositoryStatus.CLONING.value,
+                    str(owner_token),
+                    now_text,
+                ),
             )
             connection.commit()
             return result.rowcount == 1
@@ -928,27 +1132,173 @@ def update_repository_status(
             raise
 
 
-def claim_repository_clone(session_id: UUID) -> bool:
-    """Atomically claim a pending clone for an active session."""
+def claim_repository_clone(session_id: UUID) -> UUID | None:
+    """Atomically claim a pending clone and return its owner token."""
+    owner_token = uuid4()
     with closing(_connect()) as connection:
         _initialize_database(connection)
         connection.execute("BEGIN IMMEDIATE")
         try:
+            now = datetime.now(timezone.utc)
+            lease_expires_at = (now + REPOSITORY_CLONE_LEASE_DURATION).isoformat()
             result = connection.execute(
                 """UPDATE sessions
-                   SET repository_status = ?
+                   SET repository_status = ?, clone_owner_token = ?,
+                       clone_lease_expires_at = ?
                    WHERE session_id = ?
                      AND status = ?
                      AND repository_status = ?""",
                 (
                     RepositoryStatus.CLONING.value,
+                    str(owner_token),
+                    lease_expires_at,
                     str(session_id),
                     SessionStatus.ACTIVE.value,
                     RepositoryStatus.PENDING.value,
                 ),
             )
             connection.commit()
+            return owner_token if result.rowcount == 1 else None
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def claim_failed_repository_clone(session_id: UUID) -> UUID | None:
+    """Atomically claim an ACTIVE FAILED clone for a retry attempt."""
+    owner_token = uuid4()
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = datetime.now(timezone.utc)
+            lease_expires_at = (now + REPOSITORY_CLONE_LEASE_DURATION).isoformat()
+            result = connection.execute(
+                """UPDATE sessions
+                   SET repository_status = ?, local_repository_path = '',
+                       clone_owner_token = ?, clone_lease_expires_at = ?
+                   WHERE session_id = ?
+                     AND status = ?
+                     AND repository_status = ?""",
+                (
+                    RepositoryStatus.CLONING.value,
+                    str(owner_token),
+                    lease_expires_at,
+                    str(session_id),
+                    SessionStatus.ACTIVE.value,
+                    RepositoryStatus.FAILED.value,
+                ),
+            )
+            connection.commit()
+            return owner_token if result.rowcount == 1 else None
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def renew_repository_clone_lease(session_id: UUID, owner_token: UUID) -> bool:
+    """Extend an active, unexpired clone lease owned by ``owner_token``."""
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = datetime.now(timezone.utc)
+            now_text = now.isoformat()
+            lease_expires_at = (now + REPOSITORY_CLONE_LEASE_DURATION).isoformat()
+            result = connection.execute(
+                """UPDATE sessions
+                   SET clone_lease_expires_at = ?
+                   WHERE session_id = ?
+                     AND status = ?
+                     AND repository_status = ?
+                     AND clone_owner_token = ?
+                     AND clone_lease_expires_at IS NOT NULL
+                     AND julianday(clone_lease_expires_at) > julianday(?)""",
+                (
+                    lease_expires_at,
+                    str(session_id),
+                    SessionStatus.ACTIVE.value,
+                    RepositoryStatus.CLONING.value,
+                    str(owner_token),
+                    now_text,
+                ),
+            )
+            connection.commit()
             return result.rowcount == 1
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def recover_interrupted_repository_clones() -> list[tuple[UUID, str, UUID]]:
+    """Atomically claim active sessions whose clone attempt was interrupted.
+
+    Each returned attempt is already in CLONING with a new owner token and
+    lease, so concurrent workers cannot schedule the same recovery attempt.
+    """
+    interrupted_clone_predicate = """(
+        repository_status = ?
+        OR (
+            repository_status = ?
+            AND (
+                clone_owner_token IS NULL OR clone_owner_token = ''
+                OR clone_lease_expires_at IS NULL OR clone_lease_expires_at = ''
+                OR julianday(clone_lease_expires_at) IS NULL
+                OR julianday(clone_lease_expires_at) <= julianday(?)
+            )
+        )
+    )"""
+
+    recovered: list[tuple[UUID, str, UUID]] = []
+    with closing(_connect()) as connection:
+        _initialize_database(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = datetime.now(timezone.utc)
+            now_text = now.isoformat()
+            lease_expires_at = (now + REPOSITORY_CLONE_LEASE_DURATION).isoformat()
+            candidates = connection.execute(
+                f"""SELECT session_id, github_url FROM sessions
+                    WHERE status = ? AND {interrupted_clone_predicate}
+                    ORDER BY created_at, session_id""",
+                (
+                    SessionStatus.ACTIVE.value,
+                    RepositoryStatus.PENDING.value,
+                    RepositoryStatus.CLONING.value,
+                    now_text,
+                ),
+            ).fetchall()
+
+            for candidate in candidates:
+                owner_token = uuid4()
+                result = connection.execute(
+                    f"""UPDATE sessions
+                        SET repository_status = ?, clone_owner_token = ?,
+                            clone_lease_expires_at = ?
+                        WHERE session_id = ? AND status = ?
+                          AND {interrupted_clone_predicate}""",
+                    (
+                        RepositoryStatus.CLONING.value,
+                        str(owner_token),
+                        lease_expires_at,
+                        candidate["session_id"],
+                        SessionStatus.ACTIVE.value,
+                        RepositoryStatus.PENDING.value,
+                        RepositoryStatus.CLONING.value,
+                        now_text,
+                    ),
+                )
+                if result.rowcount == 1:
+                    recovered.append(
+                        (
+                            UUID(candidate["session_id"]),
+                            candidate["github_url"],
+                            owner_token,
+                        )
+                    )
+
+            connection.commit()
+            return recovered
         except Exception:
             connection.rollback()
             raise

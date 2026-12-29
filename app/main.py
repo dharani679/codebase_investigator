@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, suppress
 import logging
 import os
 import time
+from threading import Event, Thread
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
@@ -26,9 +27,14 @@ from app.agents.investigation_agent import (
     investigate_repository,
     update_conversation_summary,
 )
+from app.agents.investigation_task_manager import (
+    InvestigationTaskManager,
+    TurnCompletionError,
+)
 from app.tools.repository_tools import clone_repository
 from app.storage.session_store import (
     begin_conversation_turn,
+    claim_conversation_turn_execution,
     complete_conversation_turn,
     create_session,
     fail_conversation_turn,
@@ -38,6 +44,9 @@ from app.storage.session_store import (
     expire_inactive_sessions,
     purge_expired_sessions,
     claim_repository_clone,
+    claim_failed_repository_clone,
+    recover_interrupted_repository_clones,
+    renew_repository_clone_lease,
     update_repository_status,
 )
 
@@ -45,6 +54,7 @@ from app.storage.session_store import (
 SESSION_EXPIRY_CHECK_INTERVAL_SECONDS = int(
     os.getenv("SESSION_EXPIRY_CHECK_INTERVAL_SECONDS", "900")
 )
+REPOSITORY_CLONE_LEASE_RENEW_INTERVAL_SECONDS = 60
 if SESSION_EXPIRY_CHECK_INTERVAL_SECONDS <= 0:
     raise ValueError("SESSION_EXPIRY_CHECK_INTERVAL_SECONDS must be positive.")
 
@@ -77,8 +87,67 @@ async def _periodic_session_expiry() -> None:
         await asyncio.sleep(SESSION_EXPIRY_CHECK_INTERVAL_SECONDS)
 
 
+async def _schedule_recovered_repository_clones(application: FastAPI) -> None:
+    try:
+        recovered_attempts = await asyncio.to_thread(
+            recover_interrupted_repository_clones
+        )
+    except Exception:
+        logger.exception("repository_clone_startup_recovery_failed")
+        return
+
+    clone_tasks = application.state.repository_clone_tasks
+    for session_id, github_url, owner_token in recovered_attempts:
+        try:
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    clone_repository_for_session,
+                    session_id,
+                    github_url,
+                    owner_token,
+                ),
+                name=f"repository-clone-recovery-{session_id}",
+            )
+        except Exception:
+            logger.exception(
+                "repository_clone_recovery_schedule_failed session_id=%s",
+                session_id,
+            )
+            continue
+
+        clone_tasks.add(task)
+
+        def discard_finished_clone_task(
+            finished_task, recovered_session_id=session_id
+        ):
+            clone_tasks.discard(finished_task)
+            if finished_task.cancelled():
+                return
+            error = finished_task.exception()
+            if error is not None:
+                logger.error(
+                    "repository_clone_recovery_task_failed session_id=%s "
+                    "error_type=%s",
+                    recovered_session_id,
+                    type(error).__name__,
+                )
+
+        task.add_done_callback(discard_finished_clone_task)
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    clone_tasks = set()
+    application.state.repository_clone_tasks = clone_tasks
+    investigation_manager = InvestigationTaskManager(
+        claim_turn=claim_conversation_turn_execution,
+        investigator=investigate_repository,
+        complete_turn=complete_conversation_turn,
+        fail_turn=fail_conversation_turn,
+        summary_updater=update_conversation_summary,
+        timeout_seconds=INVESTIGATION_TIMEOUT_SECONDS,
+    )
+    application.state.investigation_task_manager = investigation_manager
     expiry_task = asyncio.create_task(
         _periodic_session_expiry(),
         name="session-expiry",
@@ -89,11 +158,15 @@ async def lifespan(application: FastAPI):
         SESSION_EXPIRY_CHECK_INTERVAL_SECONDS,
     )
     try:
+        await _schedule_recovered_repository_clones(application)
         yield
     finally:
+        await investigation_manager.shutdown()
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task
+        if clone_tasks:
+            await asyncio.gather(*tuple(clone_tasks), return_exceptions=True)
         logger.info("session_expiry_task_stopped")
 
 
@@ -202,27 +275,95 @@ def health_check():
     }
 
 
-def clone_repository_for_session(session_id: UUID, github_url: str) -> None:
-    if not claim_repository_clone(session_id):
+def clone_repository_for_session(
+    session_id: UUID,
+    github_url: str,
+    owner_token: UUID | None = None,
+) -> None:
+    recovered_owner = owner_token is not None
+    if not recovered_owner:
+        owner_token = claim_repository_clone(session_id)
+    if owner_token is None:
         logger.info(
             "session_repository_clone_claim_rejected session_id=%s",
             session_id,
         )
         return
-    try:
-        repository_path = clone_repository(github_url)
-    except Exception:
-        update_repository_status(session_id, RepositoryStatus.FAILED)
-        logger.exception(
-            "session_repository_clone_failed session_id=%s",
+    if recovered_owner and not renew_repository_clone_lease(session_id, owner_token):
+        logger.info(
+            "session_repository_recovered_clone_claim_expired session_id=%s",
             session_id,
         )
-    else:
+        return
+
+    stop_renewal = Event()
+    lease_lost = Event()
+
+    def renew_lease_until_stopped() -> None:
+        while not stop_renewal.wait(REPOSITORY_CLONE_LEASE_RENEW_INTERVAL_SECONDS):
+            try:
+                renewed = renew_repository_clone_lease(session_id, owner_token)
+            except Exception as error:
+                logger.error(
+                    "session_repository_clone_lease_renewal_failed "
+                    "session_id=%s error_type=%s",
+                    session_id,
+                    type(error).__name__,
+                )
+                lease_lost.set()
+                return
+            if not renewed:
+                logger.warning(
+                    "session_repository_clone_lease_rejected session_id=%s",
+                    session_id,
+                )
+                lease_lost.set()
+                return
+
+    renewal_thread = Thread(
+        target=renew_lease_until_stopped,
+        name=f"repository-clone-lease-{session_id}",
+        daemon=True,
+    )
+    renewal_thread.start()
+    clone_error = None
+    try:
+        if recovered_owner:
+            repository_path = clone_repository(github_url, force_clone=True)
+        else:
+            repository_path = clone_repository(github_url)
+    except Exception as error:
+        clone_error = error
+    finally:
+        stop_renewal.set()
+        renewal_thread.join()
+
+    if lease_lost.is_set():
+        logger.warning(
+            "session_repository_clone_result_discarded session_id=%s",
+            session_id,
+        )
+        return
+
+    if clone_error is not None:
         update_repository_status(
             session_id,
-            RepositoryStatus.READY,
-            repository_path,
+            RepositoryStatus.FAILED,
+            owner_token=owner_token,
         )
+        logger.error(
+            "session_repository_clone_failed session_id=%s",
+            session_id,
+            exc_info=(type(clone_error), clone_error, clone_error.__traceback__),
+        )
+        return
+
+    update_repository_status(
+        session_id,
+        RepositoryStatus.READY,
+        repository_path,
+        owner_token=owner_token,
+    )
 
 
 @app.post("/api/v1/sessions", response_model=SessionResponse, status_code=201)
@@ -237,6 +378,65 @@ def create_session_endpoint(
         str(request.github_url),
     )
     return session
+
+
+@app.post("/api/v1/sessions/{session_id}/repository/retry", status_code=202)
+def retry_session_repository_endpoint(
+    session_id: UUID,
+    background_tasks: BackgroundTasks,
+):
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.status.value != "ACTIVE":
+        raise HTTPException(status_code=409, detail="Session is not active.")
+    if session.repository_status != RepositoryStatus.FAILED:
+        raise HTTPException(
+            status_code=409,
+            detail="Repository clone can only be retried when status is FAILED.",
+        )
+
+    owner_token = claim_failed_repository_clone(session_id)
+    if owner_token is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Repository clone retry is no longer available.",
+        )
+
+    try:
+        background_tasks.add_task(
+            clone_repository_for_session,
+            session_id,
+            str(session.github_url),
+            owner_token,
+        )
+    except Exception as error:
+        try:
+            update_repository_status(
+                session_id,
+                RepositoryStatus.FAILED,
+                owner_token=owner_token,
+            )
+        except Exception:
+            logger.exception(
+                "session_repository_retry_schedule_rollback_failed "
+                "session_id=%s",
+                session_id,
+            )
+        logger.exception(
+            "session_repository_retry_schedule_failed session_id=%s",
+            session_id,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Repository clone retry could not be scheduled.",
+        ) from error
+
+    return {
+        "session_id": str(session_id),
+        "repository_status": RepositoryStatus.CLONING.value,
+        "message": "Repository clone retry accepted.",
+    }
 
 
 @app.get("/api/v1/sessions/{session_id}", response_model=SessionResponse)
@@ -493,51 +693,26 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     type(error).__name__,
                 )
 
+            manager = websocket.app.state.investigation_task_manager
             try:
-                investigation_started_at = time.perf_counter()
-                logger.info(
-                    "websocket_investigation_started session_id=%s history_message_count=%d",
-                    parsed_session_id,
-                    len(conversation_history),
-                )
-                answer = await asyncio.to_thread(
-                    investigate_repository,
-                    current_session.local_repository_path,
-                    question,
-                    deadline=time.monotonic() + INVESTIGATION_TIMEOUT_SECONDS,
+                investigation_task = manager.submit(
+                    turn_id=turn_id,
+                    session_id=parsed_session_id,
+                    lease_owner_token=lease_owner_token,
+                    repository_path=current_session.local_repository_path,
+                    question=question,
                     conversation_history=conversation_history,
                     conversation_summary=conversation_summary,
                 )
-            except asyncio.CancelledError:
-                persist_turn_failure("FAILED", "investigation_cancelled")
-                raise
-            except TimeoutError as error:
-                persist_turn_failure("TIMED_OUT", "investigation_timeout")
-                logger.warning(
-                    "websocket_investigation_timed_out session_id=%s turn_id=%s "
-                    "duration_ms=%.1f error_type=%s",
+            except Exception as error:
+                await asyncio.to_thread(
+                    persist_turn_failure, "FAILED", "investigation_schedule"
+                )
+                logger.error(
+                    "websocket_investigation_schedule_failed "
+                    "session_id=%s turn_id=%s error_type=%s",
                     parsed_session_id,
                     turn_id,
-                    (time.perf_counter() - investigation_started_at) * 1000,
-                    type(error).__name__,
-                )
-                await _send_websocket_json(
-                    websocket,
-                    {
-                        "type": "error",
-                        "message": str(error),
-                    },
-                    send_lock,
-                    connection_closed,
-                )
-            except Exception as error:
-                persist_turn_failure("FAILED", "investigation_error")
-                logger.error(
-                    "websocket_investigation_failed session_id=%s turn_id=%s "
-                    "duration_ms=%.1f error_type=%s",
-                    current_session.session_id,
-                    turn_id,
-                    (time.perf_counter() - investigation_started_at) * 1000,
                     type(error).__name__,
                 )
                 await _send_websocket_json(
@@ -549,59 +724,44 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                     send_lock,
                     connection_closed,
                 )
-            else:
-                logger.info(
-                    "websocket_investigation_completed session_id=%s duration_ms=%.1f",
-                    parsed_session_id,
-                    (time.perf_counter() - investigation_started_at) * 1000,
-                )
-                try:
-                    complete_conversation_turn(
-                        parsed_session_id, turn_id, lease_owner_token, answer
-                    )
-                except asyncio.CancelledError:
-                    persist_turn_failure("FAILED", "completion_cancelled")
-                    raise
-                except Exception as error:
-                    persist_turn_failure("FAILED", "completion_error")
-                    logger.error(
-                        "websocket_conversation_turn_completion_failed "
-                        "session_id=%s turn_id=%s error_type=%s",
-                        parsed_session_id,
-                        turn_id,
-                        type(error).__name__,
-                    )
-                    await _send_websocket_json(
-                        websocket,
-                        {
-                            "type": "error",
-                            "message": (
-                                "Investigation completed, but conversation "
-                                "history could not be saved."
-                            ),
-                        },
-                        send_lock,
-                        connection_closed,
-                    )
-                    continue
+                continue
 
-                logger.info(
-                    "websocket_conversation_turn_completed session_id=%s turn_id=%s",
-                    parsed_session_id,
-                    turn_id,
+            try:
+                # The lifespan-owned task survives cancellation of this handler.
+                answer = await asyncio.shield(investigation_task)
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError as error:
+                await _send_websocket_json(
+                    websocket,
+                    {"type": "error", "message": str(error)},
+                    send_lock,
+                    connection_closed,
                 )
-                try:
-                    await asyncio.to_thread(
-                        update_conversation_summary, parsed_session_id
-                    )
-                except Exception as error:
-                    logger.warning(
-                        "websocket_conversation_summary_update_failed "
-                        "session_id=%s turn_id=%s error_type=%s",
-                        parsed_session_id,
-                        turn_id,
-                        type(error).__name__,
-                    )
+            except TurnCompletionError:
+                await _send_websocket_json(
+                    websocket,
+                    {
+                        "type": "error",
+                        "message": (
+                            "Investigation completed, but conversation "
+                            "history could not be saved."
+                        ),
+                    },
+                    send_lock,
+                    connection_closed,
+                )
+            except Exception as error:
+                await _send_websocket_json(
+                    websocket,
+                    {
+                        "type": "error",
+                        "message": f"Repository investigation failed: {error}",
+                    },
+                    send_lock,
+                    connection_closed,
+                )
+            else:
                 logger.info(
                     "websocket_answer_ready session_id=%s turn_id=%s",
                     parsed_session_id,
@@ -609,10 +769,7 @@ async def session_websocket(websocket: WebSocket, session_id: str):
                 )
                 await _send_websocket_json(
                     websocket,
-                    {
-                        "type": "response",
-                        "answer": answer,
-                    },
+                    {"type": "response", "answer": answer},
                     send_lock,
                     connection_closed,
                 )

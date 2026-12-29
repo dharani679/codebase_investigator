@@ -14,6 +14,11 @@ from app.schemas.session import SessionStatus
 from app.storage import session_store
 
 
+@pytest.fixture(autouse=True)
+def disable_clone_recovery_in_maintenance_tests(monkeypatch):
+    monkeypatch.setattr(main, "recover_interrupted_repository_clones", lambda: [])
+
+
 @pytest.fixture
 def isolated_lifecycle_database(monkeypatch):
     database_path = Path(__file__).parent / f"lifecycle-restart-{uuid4()}.db"

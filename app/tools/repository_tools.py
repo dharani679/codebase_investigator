@@ -3,6 +3,7 @@ import logging
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import uuid4
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -14,7 +15,7 @@ FILE_STRUCTURE_TRUNCATION_NOTICE = (
 )
 
 
-def clone_repository(github_url: str) -> str:
+def clone_repository(github_url: str, force_clone: bool = False) -> str:
     parsed_url = urlparse(github_url)
     parts = [part for part in parsed_url.path.strip("/").split("/") if part]
     if (
@@ -35,7 +36,12 @@ def clone_repository(github_url: str) -> str:
         raise ValueError("GitHub owner and repository name must not be empty.")
     repo_path = REPOSITORY_DIR / owner / repo_name
     repo_path.parent.mkdir(parents=True, exist_ok=True)
-    if repo_path.exists():
+    if force_clone:
+        # A directory left by an interrupted attempt does not establish that
+        # cloning completed. Use a fresh attempt-specific destination without
+        # deleting or reusing the existing directory.
+        repo_path = REPOSITORY_DIR / owner / f"{repo_name}.recovery-{uuid4().hex}"
+    elif repo_path.exists():
         logger.info("repository_reused repository=%s/%s", owner, repo_name)
         return str(repo_path)
     started_at = time.perf_counter()

@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main
 from app.main import app
 from app.storage import session_store
 
@@ -78,7 +79,7 @@ def test_version_two_migration_preserves_sessions_and_backfills_activity(
         ).fetchone()
         version = connection.execute("PRAGMA user_version").fetchone()[0]
 
-    assert version == 4
+    assert version == 5
     assert row["last_activity_at"] == created_at
     assert row["expired_at"] is None
     assert row["created_at"] == created_at
@@ -130,7 +131,10 @@ def test_successful_completion_refreshes_activity_with_turn_completion(
     assert turn["status"] == "COMPLETED"
 
 
-def test_get_session_status_request_does_not_refresh_activity(isolated_database):
+def test_get_session_status_request_does_not_refresh_activity(
+    isolated_database, monkeypatch
+):
+    monkeypatch.setattr(main, "recover_interrupted_repository_clones", lambda: [])
     session = session_store.create_session("https://github.com/example/read-only")
     old_activity = "2024-01-01T00:00:00+00:00"
     with closing(session_store._connect()) as connection, connection:

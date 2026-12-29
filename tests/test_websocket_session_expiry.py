@@ -29,10 +29,13 @@ def isolated_database(monkeypatch):
 
 def _ready_session():
     session = session_store.create_session("https://github.com/example/websocket")
+    owner_token = session_store.claim_repository_clone(session.session_id)
+    assert owner_token is not None
     assert session_store.update_repository_status(
         session.session_id,
         RepositoryStatus.READY,
         "repositories/example/websocket",
+        owner_token,
     )
     return session
 
@@ -272,6 +275,154 @@ def test_monitor_stops_after_client_disconnect(isolated_database, monkeypatch):
         sleep(0.05)
         with calls_lock:
             assert calls == after_disconnect
+
+
+def test_disconnected_client_investigation_completes_and_is_available_after_reconnect(
+    isolated_database, monkeypatch
+):
+    monkeypatch.setattr(main, "WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS", 30)
+    session = _ready_session()
+    investigation_started = Event()
+    finish_investigation = Event()
+    turn_completed = Event()
+    investigation_calls = []
+    original_complete = main.complete_conversation_turn
+
+    def investigate(repository_path, question, **kwargs):
+        investigation_calls.append(question)
+        investigation_started.set()
+        assert finish_investigation.wait(timeout=5)
+        return "Answer persisted after disconnect"
+
+    def track_completion(*args, **kwargs):
+        result = original_complete(*args, **kwargs)
+        turn_completed.set()
+        return result
+
+    monkeypatch.setattr(main, "investigate_repository", investigate)
+    monkeypatch.setattr(main, "complete_conversation_turn", track_completion)
+    monkeypatch.setattr(main, "update_conversation_summary", lambda session_id: None)
+
+    question = "Question asked before disconnect"
+    with TestClient(main.app) as client:
+        with client.websocket_connect(
+            f"/api/v1/sessions/{session.session_id}/ws"
+        ) as websocket:
+            _receive_connection_prelude(websocket, session)
+            websocket.send_json({"type": "question", "question": question})
+            assert investigation_started.wait(timeout=2)
+            websocket.close()
+
+        # Exiting the socket context cancels its handler in TestClient. The
+        # lifespan-owned investigation must remain active independently.
+        with client.websocket_connect(
+            f"/api/v1/sessions/{session.session_id}/ws"
+        ) as reconnect:
+            _receive_connection_prelude(reconnect, session)
+            reconnect.send_json({"type": "question", "question": question})
+            error = reconnect.receive_json()
+            assert error["type"] == "error"
+            assert "pending" in error["message"].lower()
+
+        assert investigation_calls == [question]
+        finish_investigation.set()
+        assert turn_completed.wait(timeout=2)
+
+        # A later reconnect receives the persisted completed pair in order.
+        with client.websocket_connect(
+            f"/api/v1/sessions/{session.session_id}/ws"
+        ) as reconnect:
+            assert reconnect.receive_json() == {
+                "session_id": str(session.session_id),
+                "repository_status": RepositoryStatus.READY.value,
+            }
+            assert reconnect.receive_json() == {
+                "type": "history",
+                "messages": [
+                    {"role": "user", "content": question},
+                    {
+                        "role": "assistant",
+                        "content": "Answer persisted after disconnect",
+                    },
+                ],
+            }
+
+    with closing(session_store._connect()) as connection:
+        turn_rows = connection.execute(
+            "SELECT status FROM conversation_turns WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchall()
+        message_rows = connection.execute(
+            """SELECT role, content FROM conversation_messages
+               WHERE session_id = ? ORDER BY created_at ASC, rowid ASC""",
+            (str(session.session_id),),
+        ).fetchall()
+
+    assert [row["status"] for row in turn_rows] == ["COMPLETED"]
+    assert [(row["role"], row["content"]) for row in message_rows] == [
+        ("user", question),
+        ("assistant", "Answer persisted after disconnect"),
+    ]
+    assert investigation_calls == [question]
+
+
+def test_disconnected_client_investigation_failure_marks_turn_failed(
+    isolated_database, monkeypatch
+):
+    monkeypatch.setattr(main, "WEBSOCKET_SESSION_STATUS_POLL_INTERVAL_SECONDS", 30)
+    session = _ready_session()
+    investigation_started = Event()
+    finish_investigation = Event()
+    turn_failed = Event()
+    original_fail = main.fail_conversation_turn
+
+    def investigate(repository_path, question, **kwargs):
+        investigation_started.set()
+        assert finish_investigation.wait(timeout=5)
+        raise RuntimeError("controlled investigation failure")
+
+    def track_failure(*args, **kwargs):
+        result = original_fail(*args, **kwargs)
+        turn_failed.set()
+        return result
+
+    monkeypatch.setattr(main, "investigate_repository", investigate)
+    monkeypatch.setattr(main, "fail_conversation_turn", track_failure)
+
+    question = "Question whose investigation fails after disconnect"
+    with TestClient(main.app) as client:
+        with client.websocket_connect(
+            f"/api/v1/sessions/{session.session_id}/ws"
+        ) as websocket:
+            _receive_connection_prelude(websocket, session)
+            websocket.send_json({"type": "question", "question": question})
+            assert investigation_started.wait(timeout=2)
+            websocket.close()
+
+        finish_investigation.set()
+        assert turn_failed.wait(timeout=2)
+
+        with client.websocket_connect(
+            f"/api/v1/sessions/{session.session_id}/ws"
+        ) as websocket:
+            _receive_connection_prelude(websocket, session)
+
+    with closing(session_store._connect()) as connection:
+        turn_rows = connection.execute(
+            "SELECT status FROM conversation_turns WHERE session_id = ?",
+            (str(session.session_id),),
+        ).fetchall()
+        message_rows = connection.execute(
+            """SELECT role, content FROM conversation_messages
+               WHERE session_id = ? ORDER BY created_at ASC, rowid ASC""",
+            (str(session.session_id),),
+        ).fetchall()
+
+    assert [row["status"] for row in turn_rows] == ["FAILED"]
+    assert [(row["role"], row["content"]) for row in message_rows] == [
+        ("user", question),
+    ]
+    assert session_store.get_recent_conversation_messages(session.session_id) == []
 
 
 def test_investigation_finishes_safely_while_valid_lease_blocks_expiry(

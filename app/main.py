@@ -15,6 +15,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.middleware.cors import CORSMiddleware
 from app.logging_config import configure_logging, request_id_context
 
 
@@ -175,6 +176,13 @@ app = FastAPI(
     description="An AI agent that investigates GitHub repositories",
     version="1.0.0",
     lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 INVESTIGATION_TIMEOUT_SECONDS = 120
